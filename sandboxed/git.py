@@ -12,9 +12,7 @@ import os
 import re
 import shutil
 import secrets
-import signal
 import stat
-import subprocess
 import tempfile
 import time
 from urllib.parse import urlsplit
@@ -23,8 +21,10 @@ from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 from git import GitCommandError
 from git.util import remove_password_if_present
 
+from . import sandbox
 from .errors import TaskError, MaliciousContentError
 from .files import get_temp_dir
+from .sandbox import Limits, Sandbox
 
 GIT_ENV = {
 	"GIT_TERMINAL_PROMPT": "0",
@@ -59,29 +59,36 @@ ZIP_MAX_TIME = 4354819198
 GIT_TIMEOUT = 15
 GIT_FETCH_TIMEOUT = 300
 
+# Limits for a git command. The container's memory limit applies on top, and mmap'd packs count to the address space.
+GIT_MEMORY = 4 << 30
+GIT_FILE_SIZE = 2 << 30
+GIT_OUTPUT = 64 << 20
 
-# GitPython's kill_after_timeout misses git's helper processes, so kill the whole group instead
-def _run_git(args: List[str], timeout: float, cwd: Optional[str] = None, input: Optional[str] = None) -> str:
+
+# Runs git in a sandbox that can only write to work_dir, with network if asked for.
+# Not isolated when `isolate` is False, but git's helper processes are still killed on timeout.
+def _run_git(args: List[str], timeout: float, cwd: Optional[str] = None, input: Optional[str] = None, *,
+		isolate: bool = False, network: bool = False, work_dir: Optional[str] = None) -> str:
 	command = remove_password_if_present(["git"] + args)
-	env = {**os.environ, **GIT_ENV, "LANGUAGE": "C", "LC_ALL": "C"}
-	proc = subprocess.Popen(["git"] + args, cwd=cwd, env=env,  # noqa: S603 - argument list, no shell
-			stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
-			stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+	box = Sandbox(network=network, rw_paths=[work_dir] if work_dir else [], cwd=cwd,
+			env={**GIT_ENV, "LANGUAGE": "C", "LC_ALL": "C"},
+			limits=Limits(seconds=timeout, memory_bytes=GIT_MEMORY, file_bytes=GIT_FILE_SIZE, output_bytes=GIT_OUTPUT))
+	stdin = b"" if input is None else input.encode("utf-8", "surrogateescape")
+	result = sandbox.run(["git"] + args, box, stdin=stdin, isolate=isolate)
 
-	try:
-		stdout, stderr = proc.communicate(input=input, timeout=timeout)
-	except subprocess.TimeoutExpired:
-		raise GitCommandError(command, "timeout", f"Timed out after {timeout:.0f} seconds") from None
-	finally:
-		if proc.returncode is None:
-			with contextlib.suppress(ProcessLookupError):
-				os.killpg(proc.pid, signal.SIGKILL)
-			proc.communicate()
+	stderr = result.stderr.decode("utf-8", "replace")
+	if result.timed_out:
+		raise GitCommandError(command, "timeout", f"Timed out after {timeout:.0f} seconds")
+	if result.returncode != 0:
+		raise GitCommandError(command, result.returncode, stderr)
+	if result.truncated:
+		raise TaskError(f"Too much output from git {args[0]}")
 
-	if proc.returncode != 0:
-		raise GitCommandError(command, proc.returncode, stderr)
+	return result.stdout.decode("utf-8", "surrogateescape")
 
-	return stdout
+
+def git_error_message(e: GitCommandError) -> str:
+	return str(e.stderr).replace("stderr: ", "").strip()
 
 
 # Returns the https URL to fetch from, or throws `TaskError` if the host isn't allowed.
@@ -188,16 +195,38 @@ def _get_gitlinks(repo_dir: str) -> Set[str]:
 	return {path for mode, path in _ls_files(repo_dir) if mode == "160000"}
 
 
-# Each level is validated before it is fetched, so nested .gitmodules are checked too
-def _update_submodules(repo_dir: str, allowed_hosts: Collection[str], deadline: float, depth: int = 1,
-		count: int = 0) -> int:
+# The paths of the submodules to fetch in repo_dir, after checking them. Runs in the sandbox, see __main__.py.
+def read_submodule_paths(repo_dir: str, allowed_hosts: Collection[str]) -> List[str]:
 	modules = _read_gitmodules(repo_dir)
 	if len(modules) == 0:
-		return count
+		return []
 
 	gitlinks = _get_gitlinks(repo_dir)
-	paths = _check_submodules({name: fields for name, fields in modules.items()
+	return _check_submodules({name: fields for name, fields in modules.items()
 			if fields.get("path") in gitlinks}, allowed_hosts)
+
+
+def _submodule_paths(repo_dir: str, work_dir: str, allowed_hosts: Collection[str], isolate: bool) -> List[str]:
+	if not isolate:
+		return read_submodule_paths(repo_dir, allowed_hosts)
+
+	paths = sandbox.run_python("submodule-paths", {"repo_dir": repo_dir, "allowed_hosts": list(allowed_hosts)},
+			Sandbox(ro_paths=[work_dir]))
+
+	# The sandbox may have been taken over, so check what it returns
+	if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
+		raise MaliciousContentError(f"Submodule paths are not a list of strings: {paths!r:.200}")
+	for path in paths:
+		_check_submodule_path(path)
+	if len({path.lower() for path in paths}) != len(paths):
+		raise MaliciousContentError("Submodule paths are not unique")
+	return paths
+
+
+# The worker drives the loop: each level is checked without network before it is fetched
+def _update_submodules(repo_dir: str, work_dir: str, allowed_hosts: Collection[str], deadline: float, isolate: bool,
+		depth: int = 1, count: int = 0) -> int:
+	paths = _submodule_paths(repo_dir, work_dir, allowed_hosts, isolate)
 	if len(paths) == 0:
 		return count
 
@@ -212,10 +241,12 @@ def _update_submodules(repo_dir: str, allowed_hosts: Collection[str], deadline: 
 	if timeout <= 0:
 		raise TaskError("Timed out fetching submodules")
 
-	_run_git(["submodule", "update", "--init", "--"] + paths, timeout, cwd=repo_dir)
+	_run_git(["submodule", "update", "--init", "--"] + paths, timeout, cwd=repo_dir, isolate=isolate, network=True,
+			work_dir=work_dir)
 
 	for path in paths:
-		count = _update_submodules(os.path.join(repo_dir, path), allowed_hosts, deadline, depth + 1, count)
+		count = _update_submodules(os.path.join(repo_dir, path), work_dir, allowed_hosts, deadline, isolate, depth + 1,
+				count)
 
 	return count
 
@@ -224,15 +255,17 @@ def _update_submodules(repo_dir: str, allowed_hosts: Collection[str], deadline: 
 # Returns a tuple of path and repo on sucess.
 # Throws `TaskError` on failure.
 @contextlib.contextmanager
-def clone_repo(url_str, allowed_hosts: Collection[str], ref=None, recursive=False):
+def clone_repo(url_str, allowed_hosts: Collection[str], ref=None, recursive=False, *, isolate: bool = True):
 	git_dir = os.path.join(tempfile.gettempdir(), secrets.token_hex(5))
 
 	try:
 		git_url = generate_git_url(url_str, allowed_hosts)
 		print("Cloning from " + git_url)
+		os.makedirs(git_dir)
 
 		if ref is None:
-			_run_git(["clone", "--depth=1", "--", git_url, git_dir], GIT_FETCH_TIMEOUT)
+			_run_git(["clone", "--depth=1", "--", git_url, git_dir], GIT_FETCH_TIMEOUT, isolate=isolate, network=True,
+					work_dir=git_dir)
 			repo = git.Repo(git_dir)
 			repo.git.update_environment(**GIT_ENV)
 		else:
@@ -242,18 +275,20 @@ def clone_repo(url_str, allowed_hosts: Collection[str], ref=None, recursive=Fals
 			repo.git.update_environment(**GIT_ENV)
 			origin = repo.create_remote("origin", url=git_url)
 			assert origin.exists()
-			_run_git(["fetch", "origin"], GIT_FETCH_TIMEOUT, cwd=git_dir)
-			repo.git.checkout("--end-of-options", ref, "--")
+			_run_git(["fetch", "origin"], GIT_FETCH_TIMEOUT, cwd=git_dir, isolate=isolate, network=True,
+					work_dir=git_dir)
+			_run_git(["checkout", "--end-of-options", ref, "--"], GIT_FETCH_TIMEOUT, cwd=git_dir, isolate=isolate,
+					work_dir=git_dir)
 
 		if recursive:
-			_update_submodules(git_dir, allowed_hosts, time.monotonic() + GIT_FETCH_TIMEOUT)
+			_update_submodules(git_dir, git_dir, allowed_hosts, time.monotonic() + GIT_FETCH_TIMEOUT, isolate)
 
 		yield repo
 		return
 
 	except GitCommandError as e:
 		# This is needed to stop the backtrace being weird
-		err = e.stderr
+		err = git_error_message(e)
 
 	except gitdb.exc.BadName as e:
 		err = "Unable to find the reference " + (ref or "?") + "\n" + str(e)
@@ -261,12 +296,10 @@ def clone_repo(url_str, allowed_hosts: Collection[str], ref=None, recursive=Fals
 	finally:
 		shutil.rmtree(git_dir, ignore_errors=True)
 
-	raise TaskError(err.replace("stderr: ", "") \
-			.replace("Cloning into '" + git_dir + "'...", "") \
-			.strip())
+	raise TaskError(err.replace("Cloning into '" + git_dir + "'...", "").strip())
 
 
-def get_latest_commit(git_url, allowed_hosts: Collection[str], ref_name=None):
+def get_latest_commit(git_url, allowed_hosts: Collection[str], ref_name=None, *, isolate: bool = True):
 	git_url = generate_git_url(git_url, allowed_hosts)
 
 	if ref_name:
@@ -275,7 +308,7 @@ def get_latest_commit(git_url, allowed_hosts: Collection[str], ref_name=None):
 		ref_name = "HEAD"
 
 	remote_refs = {}
-	for ref in _run_git(["ls-remote", "--", git_url], GIT_TIMEOUT).splitlines():
+	for ref in _run_git(["ls-remote", "--", git_url], GIT_TIMEOUT, isolate=isolate, network=True).splitlines():
 		hash_ref_list = ref.split('\t')
 		remote_refs[hash_ref_list[1]] = hash_ref_list[0]
 
@@ -283,14 +316,15 @@ def get_latest_commit(git_url, allowed_hosts: Collection[str], ref_name=None):
 
 
 # @returns (tag_name, commit_hash, tag_message)
-def get_latest_tag(git_url, allowed_hosts: Collection[str]) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+def get_latest_tag(git_url, allowed_hosts: Collection[str], *, isolate: bool = True) \
+		-> Tuple[Optional[str], Optional[str], Optional[str]]:
 	git_url = generate_git_url(git_url, allowed_hosts)
 
 	with get_temp_dir() as git_dir:
 		repo = git.Repo.init(git_dir)
 		repo.git.update_environment(**GIT_ENV)
 		repo.create_remote("origin", url=git_url)
-		_run_git(["fetch", "origin"], GIT_FETCH_TIMEOUT, cwd=git_dir)
+		_run_git(["fetch", "origin"], GIT_FETCH_TIMEOUT, cwd=git_dir, isolate=isolate, network=True, work_dir=git_dir)
 
 		refs = repo.git.for_each_ref(sort="creatordate", format="%(objectname)\t%(refname)").split("\n")
 		refs = [ref for ref in refs if "refs/tags/" in ref]
@@ -315,14 +349,15 @@ def get_latest_tag(git_url, allowed_hosts: Collection[str]) -> Tuple[Optional[st
 		return tag, commit_hash, message
 
 
-def get_commit_list(git_url: str, allowed_hosts: Collection[str], start: str, end: str) -> List[str]:
+def get_commit_list(git_url: str, allowed_hosts: Collection[str], start: str, end: str, *,
+		isolate: bool = True) -> List[str]:
 	git_url = generate_git_url(git_url, allowed_hosts)
 
 	with (get_temp_dir() as git_dir):
 		repo = git.Repo.init(git_dir)
 		repo.git.update_environment(**GIT_ENV)
 		repo.create_remote("origin", url=git_url)
-		_run_git(["fetch", "origin"], GIT_FETCH_TIMEOUT, cwd=git_dir)
+		_run_git(["fetch", "origin"], GIT_FETCH_TIMEOUT, cwd=git_dir, isolate=isolate, network=True, work_dir=git_dir)
 
 		commits = repo.iter_commits(f"{start}..{end}")
 		ret = [str(commit.summary) for commit in commits]
@@ -330,8 +365,9 @@ def get_commit_list(git_url: str, allowed_hosts: Collection[str], start: str, en
 		return ret
 
 
-def get_release_notes(git_url: str, allowed_hosts: Collection[str], start: str, end: str) -> Optional[str]:
-	commits = get_commit_list(git_url, allowed_hosts, start, end)
+def get_release_notes(git_url: str, allowed_hosts: Collection[str], start: str, end: str, *,
+		isolate: bool = True) -> Optional[str]:
+	commits = get_commit_list(git_url, allowed_hosts, start, end, isolate=isolate)
 	commits = [x for x in commits if not x.startswith("Merge ")]
 	if len(commits) == 0:
 		return None

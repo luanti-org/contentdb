@@ -4,20 +4,28 @@
 
 """Runs commands on untrusted content in a bubblewrap sandbox. See docs/sandbox.md."""
 
+import json
 import os
 import resource
 import shutil
 import signal
 import subprocess
+import sys
 import threading
-from dataclasses import dataclass, field
-from typing import IO, Mapping, Optional, Sequence
+from dataclasses import dataclass, field, replace
+from typing import IO, Any, Mapping, Optional, Sequence
+
+from .errors import MaliciousContentError, TaskError
 
 SYSTEM_DIRS = ["/usr", "/lib", "/bin", "/sbin", "/etc/ssl"]
 NETWORK_FILES = ["/etc/resolv.conf", "/etc/hosts"]
 DEVICES = ["/dev/null", "/dev/zero", "/dev/random", "/dev/urandom"]
 DEFAULT_PATH = "/usr/local/bin:/usr/bin:/bin"
 TMP = "/tmp"  # noqa: S108 - a new tmpfs in the sandbox
+
+# The folder that holds the sandboxed package
+PACKAGE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MAX_ERROR_LENGTH = 2000
 
 
 class SandboxError(Exception):
@@ -178,3 +186,30 @@ def run(command: Sequence[str], box: Optional[Sandbox] = None, stdin: bytes = b"
 		timed_out=timed_out,
 		truncated=truncated[0],
 	)
+
+
+def run_python(entry: str, args: Mapping[str, Any], box: Optional[Sandbox] = None) -> Any:
+	"""Runs `python -m sandboxed <entry>` in the sandbox, and returns its result. See sandboxed/__main__.py."""
+	box = box or Sandbox()
+	box = replace(box, ro_paths=[*box.ro_paths, sys.prefix, os.path.join(PACKAGE_ROOT, "sandboxed")], cwd=PACKAGE_ROOT)
+	result = run([sys.executable, "-B", "-s", "-m", "sandboxed", entry], box, stdin=json.dumps(args).encode())
+	if result.timed_out:
+		raise TaskError("Timed out reading the package")
+
+	try:
+		if result.returncode != 0 or result.truncated:
+			raise ValueError()
+		output = json.loads(result.stdout)
+		if not isinstance(output, dict) or len(output) != 1:
+			raise ValueError()
+		[(kind, value)] = output.items()
+	except ValueError:
+		raise SandboxError(f"{entry} failed with exit code {result.returncode}: " +
+				result.stderr[-MAX_ERROR_LENGTH:].decode(errors="replace")) from None
+
+	if kind == "result":
+		return value
+	elif kind in ("task_error", "malicious") and isinstance(value, str):
+		error = TaskError if kind == "task_error" else MaliciousContentError
+		raise error(value[:MAX_ERROR_LENGTH])
+	raise SandboxError(f"{entry} returned an unknown result: {kind!r}")

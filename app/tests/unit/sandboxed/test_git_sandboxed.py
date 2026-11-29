@@ -1,0 +1,120 @@
+# ContentDB
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 rubenwardy <rw@rubenwardy>
+
+import os
+
+import pytest
+
+from sandboxed import git as git_utils
+from sandboxed import sandbox
+from sandboxed.errors import MaliciousContentError, TaskError
+from sandboxed.sandbox import SandboxError
+from app.tests.unit.utils.test_git import latest_tag_commit, latest_tag_message, latest_tag_name, master_head, \
+	test_branch_head, test_repo
+from app.tests.unit.utils.test_git_hardening import add_gitlink, commit_files, make_repo, set_gitmodule
+
+ALLOWED_HOSTS = ["github.com", "codeberg.org"]
+
+
+@pytest.fixture
+def sandbox_calls(monkeypatch):
+	"""Records the commands run through the sandbox, and whether each was isolated and had network."""
+	calls = []
+	real_run = sandbox.run
+
+	def spy(command, box=None, stdin=b"", isolate=True):
+		calls.append((list(command), isolate, box.network if box else False))
+		return real_run(command, box, stdin, isolate)
+
+	monkeypatch.setattr(sandbox, "run", spy)
+	return calls
+
+
+def test_clone_recursive(sandbox_calls):
+	with git_utils.clone_repo(test_repo, ALLOWED_HOSTS, recursive=True) as repo:
+		assert repo.head.commit.hexsha == master_head
+		assert os.path.isfile(os.path.join(repo.working_tree_dir, "chatcmdbuilder", "init.lua"))
+
+	assert all(isolate for _, isolate, _ in sandbox_calls)
+	commands = {command[1] if command[0] == "git" else command[-1]: network for command, _, network in sandbox_calls}
+	assert commands == {"clone": True, "submodule": True, "submodule-paths": False}
+
+
+def test_clone_ref(sandbox_calls):
+	with git_utils.clone_repo(test_repo, ALLOWED_HOSTS, "test-branch", recursive=True) as repo:
+		assert repo.head.commit.hexsha == test_branch_head
+		assert os.path.isfile(os.path.join(repo.working_tree_dir, "test-branch.txt"))
+
+	assert all(isolate for _, isolate, _ in sandbox_calls)
+	networks = {command[1]: network for command, _, network in sandbox_calls if command[0] == "git"}
+	assert networks == {"fetch": True, "checkout": False, "submodule": True}
+
+
+def test_remote_queries(sandbox_calls):
+	assert git_utils.get_latest_commit(test_repo, ALLOWED_HOSTS) == master_head
+	assert git_utils.get_latest_tag(test_repo, ALLOWED_HOSTS) == \
+			(latest_tag_name, latest_tag_commit, latest_tag_message)
+	assert git_utils.get_commit_list(test_repo, ALLOWED_HOSTS, test_branch_head, test_branch_head) == []
+	assert [(command[1], isolate, network) for command, isolate, network in sandbox_calls] == \
+			[("ls-remote", True, True), ("fetch", True, True), ("fetch", True, True)]
+
+
+@pytest.fixture
+def local_clone(tmp_path, monkeypatch):
+	"""Lets the sandbox clone repos from tmp_path. Submodule URLs are still checked."""
+	monkeypatch.setattr(sandbox, "SYSTEM_DIRS", [*sandbox.SYSTEM_DIRS, str(tmp_path)])
+	monkeypatch.setitem(git_utils.GIT_ENV, "GIT_ALLOW_PROTOCOL", "file")
+	monkeypatch.setattr(git_utils, "generate_git_url", lambda url, allowed_hosts: url)
+
+	def clone(ref=None):
+		with git_utils.clone_repo((tmp_path / "top").as_uri(), ALLOWED_HOSTS, ref, recursive=True):
+			pass
+	return clone
+
+
+def evil_name(top):
+	set_gitmodule(top, "../../modules/evil", "evil", "https://github.com/a/b")
+	add_gitlink(top, "evil")
+
+
+def evil_path(top):
+	set_gitmodule(top, "x", "$(touch pwned)", "https://github.com/a/b")
+	add_gitlink(top, "$(touch pwned)")
+
+
+def corrupt(top):
+	commit_files(top, {".gitmodules": "[broken\n"})
+
+
+@pytest.mark.parametrize("ref", [None, "master"])
+@pytest.mark.parametrize("make_evil, error, match", [
+	(evil_name, MaliciousContentError, "name is not allowed"),
+	(evil_path, TaskError, "path is not allowed"),
+	(corrupt, TaskError, "bad config"),
+])
+def test_submodule_checks_run_in_sandbox(tmp_path, local_clone, sandbox_calls, ref, make_evil, error, match):
+	make_evil(make_repo(tmp_path / "top"))
+	with pytest.raises(error, match=match):
+		local_clone(ref)
+
+	assert not any(command[:2] == ["git", "submodule"] for command, _, _ in sandbox_calls)
+	assert any(command[-1] == "submodule-paths" for command, _, _ in sandbox_calls)
+
+
+@pytest.mark.parametrize("paths, match", [
+	("mods/a", "not a list"),
+	([1], "not a list"),
+	(["../escape"], "path is not allowed"),
+	(["mods/.git"], "path is not allowed"),
+	(["mods/a", "MODS/A"], "not unique"),
+])
+def test_worker_checks_sandbox_result(tmp_path, monkeypatch, paths, match):
+	monkeypatch.setattr(sandbox, "run_python", lambda entry, args, box: paths)
+	with pytest.raises(MaliciousContentError, match=match):
+		git_utils._submodule_paths(str(tmp_path), str(tmp_path), ALLOWED_HOSTS, isolate=True)
+
+
+def test_run_python_crash():
+	with pytest.raises(SandboxError, match="exit code 1"):
+		sandbox.run_python("no-such-entry", {})
