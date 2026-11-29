@@ -27,7 +27,7 @@ from app.utils.misc import random_string, truncate_string
 from app.utils.models import post_bot_message, add_system_notification, add_system_audit_log, \
 	get_games_from_list, add_audit_log
 from app.utils.git import clone_repo, create_archive, get_latest_tag, get_latest_commit, get_release_notes
-from .luanticheck import build_tree, LuantiCheckError, ContentType, PackageTreeNode
+from sandboxed.luanticheck import build_tree, LuantiCheckError, ContentType, PackageTreeNode
 from .webhooktasks import post_discord_webhook
 from app import app
 from app.domain.DomainError import DomainError
@@ -35,13 +35,13 @@ from app.domain.packages import do_edit_package, ALIASES
 from app.domain.git_access import can_user_use_git, can_package_use_git, get_git_access, GitAccess
 from app.domain.game_support import game_support_update, game_support_set, game_support_update_all, game_support_remove
 from app.utils.image import get_image_size
-from app.utils.zip import check_zip_file, safe_extract_zip
+from sandboxed.zip import check_zip_file, safe_extract_zip
 from app.domain.moderation import report_malicious_content, REJECTED_MESSAGE
 from app.uploads import copy_to_uploads
 
 
 # Soft limits raise inside the task so temp dirs are cleaned up, the hard limit is a backstop.
-# They need to allow for the fetch timeouts in app.utils.git.
+# They need to allow for the fetch timeouts in sandboxed.git.
 GIT_TASK_SOFT_LIMIT = 400
 GIT_TASK_HARD_LIMIT = GIT_TASK_SOFT_LIMIT + 30
 GIT_RELEASE_SOFT_LIMIT = 900

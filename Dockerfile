@@ -48,9 +48,10 @@ COPY --from=builder /home/cdb/.venv .venv
 COPY utils utils
 COPY migrations migrations
 COPY app app
+COPY sandboxed sandboxed
 COPY --from=builder /home/cdb/translations translations
 
 # Python can't write __pycache__ at runtime
-RUN python -m compileall -q app migrations utils
+RUN python -m compileall -q app sandboxed migrations utils
 
 USER cdb

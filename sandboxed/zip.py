@@ -12,8 +12,8 @@ import zlib
 from typing import Optional
 from zipfile import ZipFile, ZipInfo, BadZipFile
 
-from app.tasks import TaskError, MaliciousContentError
-from app.utils.git import MAX_ARCHIVE_FILES
+from .errors import TaskError, MaliciousContentError
+from .git import MAX_ARCHIVE_FILES
 
 DRIVE_PATH = re.compile(r"^[A-Za-z]:")
 
