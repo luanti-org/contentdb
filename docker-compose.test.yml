@@ -67,6 +67,11 @@ services:
     <<: *test
     ports: !override
       - "127.0.0.1:5124:5123"
+    # The tests run in the app, and the sandbox tests need what the worker has. Added to no-new-privileges.
+    security_opt:
+      - seccomp=./sandbox-seccomp.json
+      - apparmor=unconfined
+      - systempaths=unconfined
 
   worker:
     extends:

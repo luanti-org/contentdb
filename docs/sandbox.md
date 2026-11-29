@@ -1,0 +1,71 @@
+# Sandbox
+
+The worker handles untrusted content: it clones package repos, reads their files and builds release
+zips. Code: [sandboxed/sandbox.py](../sandboxed/sandbox.py). Tests:
+[app/tests/unit/sandboxed/test_sandbox.py](../app/tests/unit/sandboxed/test_sandbox.py).
+
+The code that does this lives in `sandboxed/`, which never imports `app`. It can run in a
+[bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) sandbox inside the worker container,
+so that a bug in git, GitPython or our own parsing can't reach the config, the uploads or the database.
+
+## What a sandboxed command sees
+
+| Path | What | Access |
+|---|---|---|
+| `/usr`, `/lib`, `/bin`, `/sbin` | the image's system files | read-only |
+| `/etc/ssl` | CA certificates | read-only |
+| `/etc/resolv.conf`, `/etc/hosts` | only with network | read-only |
+| paths it is given | at the same path as outside | read-only, or read-write if asked |
+| `/tmp` | tmpfs, 64 MB by default | read-write |
+| `/dev` | `null`, `zero`, `random`, `urandom` only | read-only |
+| `/proc` | its own processes only | |
+
+Nothing else: no `/run/config`, no `/var/cdb`, no `/home/cdb/app`, and no environment variables apart
+from `PATH`, `HOME`, `LANG` and the ones it is given.
+
+It also has:
+
+- New user, mount, PID, IPC, UTS and cgroup namespaces, and a network namespace with only loopback
+  unless network is asked for.
+- No capabilities, and it can't create more user namespaces (`--disable-userns`).
+- A new session, so it can't reach the worker's terminal.
+- `--die-with-parent`: if the worker is killed, so is the sandbox, and everything started in it.
+
+## Limits
+
+Defaults per command, from `Limits` in `sandboxed/sandbox.py`:
+
+| Limit | Default | Enforced by |
+|---|---|---|
+| Running time | 120 s, then SIGKILL | worker |
+| Memory | 2 GB address space | `RLIMIT_AS` |
+| File size | 1 GB | `RLIMIT_FSIZE` |
+| `/tmp` | 64 MB | tmpfs size |
+| Open files | 256 | `RLIMIT_NOFILE` |
+| Output kept | 1 MB each for stdout and stderr | worker |
+| Core dumps | none | `RLIMIT_CORE` |
+
+The container's own limits (`mem_limit`, `pids_limit`, `cpus`) apply on top. The `/tmp` tmpfs counts
+towards `mem_limit`.
+
+## Docker settings
+
+Unprivileged bubblewrap needs three changes to Docker's defaults for the worker, in `docker-compose.yml`:
+
+- `seccomp=./sandbox-seccomp.json`: Docker's default seccomp profile only allows `clone`, `unshare`,
+  `mount` and the like with `CAP_SYS_ADMIN`. The profile is Docker's default with those allowed. The
+  kernel still checks permissions inside the user namespace. Regenerate it with
+  [utils/sandbox_seccomp.py](../utils/sandbox_seccomp.py) when Docker's default changes.
+- `apparmor=unconfined`: Docker's `docker-default` AppArmor profile blocks creating the namespaces.
+- `systempaths=unconfined`: Docker masks parts of `/proc` and mounts `/proc/sys` read-only, which stops
+  bwrap from mounting a new `/proc` and setting `--disable-userns`. Without a new `/proc`, a sandboxed
+  command could read the environment of the worker's processes, which holds secrets.
+
+These weaken the worker container itself a little. It still runs as an unprivileged user with no
+capabilities and `no-new-privileges`, so the unmasked `/proc` paths stay read-only to it.
+
+## Not covered
+
+With network, a sandboxed command shares the worker's network, so it can reach redis and the database
+like the worker can. Commands that handle content should run without network. Filtering the network of
+the ones that fetch is separate work.

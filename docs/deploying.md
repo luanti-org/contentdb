@@ -6,7 +6,8 @@ full commit SHA. CI only publishes commits on `master` that pass the tests.
 The server doesn't need a checkout of the code, and shouldn't have one, so nothing can
 build an image there by mistake. It only needs:
 
-* `docker-compose.yml`, downloaded at the commit being deployed, so it matches the image.
+* `docker-compose.yml` and `sandbox-seccomp.json`, downloaded at the commit being deployed, so they
+  match the image. The worker needs the seccomp profile for its [sandbox](sandbox.md).
 * `docker-compose.override.yml`, for anything specific to the server, such as ports and paths.
 * `config.cfg`, see `config.example.cfg`.
 * `.env`, as in [Getting Started](getting_started.md) but without `COMPOSE_FILE`, with
@@ -18,9 +19,10 @@ content.luanti.org is deployed with Ansible, which pins the commit and creates t
 
 1. Wait for CI to finish on the commit.
 
-2. Download the compose file for it, and set `CDB_TAG` in `.env` to the full SHA:
+2. Download the compose file and seccomp profile for it, and set `CDB_TAG` in `.env` to the full SHA:
 
 		curl -fsSLo docker-compose.yml https://raw.githubusercontent.com/luanti-org/contentdb/<sha>/docker-compose.yml
+		curl -fsSLo sandbox-seccomp.json https://raw.githubusercontent.com/luanti-org/contentdb/<sha>/sandbox-seccomp.json
 
 3. Pull the images. This fails if CI hasn't published the commit, leaving the running
    version untouched:
