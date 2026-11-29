@@ -20,8 +20,17 @@ so that a bug in git, GitPython or our own parsing can't reach the config, the u
   which reads `.gitmodules` and returns the paths to fetch. The worker checks those paths again, in
   case the sandbox was taken over, and runs the loop itself.
 
-Reading the fetched repo (`get_meta`, building the release zip, tag messages and commit lists) still
-runs in the worker for now.
+- Making a release from Git runs without network, with the repo read-only:
+  - `git rev-parse` reads the commit hash, which the worker checks is a commit hash.
+  - `python -m sandboxed release-info` reads the package (`build_tree`, translations, `.cdb.json` and the
+    Lua checks) and returns what the release check needs as JSON. The worker checks its fields and types,
+    and the names in it, then updates the database.
+  - `python -m sandboxed archive` makes the zip, and can only write to the folder it goes in. The worker
+    then checks that it is a regular file, runs the same checks as for uploaded zips, and checks that every
+    file is under the package's folder.
+
+Still in the worker for now: `get_meta`, the screenshot import, tag messages and commit lists, and zip
+uploads.
 
 ## What a sandboxed command sees
 

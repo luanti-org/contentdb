@@ -10,11 +10,14 @@ from typing import Any, Callable, Dict
 
 from git import GitCommandError
 
-from . import git
+from . import git, release
 from .errors import MaliciousContentError, TaskError
+from .luanticheck import LuantiCheckError
 
 ENTRIES: Dict[str, Callable[[Dict[str, Any]], Any]] = {
 	"submodule-paths": lambda args: git.read_submodule_paths(args["repo_dir"], args["allowed_hosts"]),
+	"release-info": release.read_release_json,
+	"archive": lambda args: git.create_archive(args["repo_dir"], args["prefix"], args["dest_path"], args["max_size"]),
 }
 
 
@@ -27,6 +30,8 @@ def main():
 		output = {"task_error": str(e.value)}
 	except MaliciousContentError as e:
 		output = {"malicious": e.reason}
+	except LuantiCheckError as e:
+		output = {"check_error": str(e.value)}
 	except GitCommandError as e:
 		output = {"task_error": git.git_error_message(e)}
 	json.dump(output, sys.stdout)
