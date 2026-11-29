@@ -26,8 +26,9 @@ so that a bug in git, GitPython or our own parsing can't reach the config, the u
     Lua checks) and returns what the release check needs as JSON. The worker checks its fields and types,
     and the names in it, then updates the database.
   - `python -m sandboxed archive` makes the zip, and can only write to the folder it goes in. The worker
-    then checks that it is a regular file, runs the same checks as for uploaded zips, and checks that every
-    file is under the package's folder.
+    then checks that it is a regular file that only holds what `create_archive` makes: deflated regular
+    files under the package's folder, with no `..`, backslashes or control characters in their names. It
+    reads every file, which checks the CRCs and the real total size.
 
 Still in the worker for now: `get_meta`, the screenshot import, tag messages and commit lists, and zip
 uploads.
@@ -36,11 +37,11 @@ uploads.
 
 | Path | What | Access |
 |---|---|---|
-| `/usr`, `/lib`, `/bin`, `/sbin` | the image's system files | read-only |
+| `/usr`, `/lib`, `/lib64`, `/bin`, `/sbin` | the image's system files, if they exist | read-only |
 | `/etc/ssl` | CA certificates | read-only |
 | `/etc/resolv.conf`, `/etc/hosts` | only with network | read-only |
 | paths it is given | at the same path as outside | read-only, or read-write if asked |
-| `/home/cdb/.venv`, `/home/cdb/sandboxed` | only for `python -m sandboxed` | read-only |
+| `/home/cdb/.venv`, its base Python install, `/home/cdb/sandboxed` | only for `python -m sandboxed` | read-only |
 | `/tmp` | tmpfs, 64 MB by default | read-write |
 | `/dev` | `null`, `zero`, `random`, `urandom` only | read-only |
 | `/proc` | its own processes only | |

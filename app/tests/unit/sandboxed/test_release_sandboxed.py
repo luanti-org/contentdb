@@ -4,7 +4,7 @@
 
 import os
 from dataclasses import asdict
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
 
 import pytest
 
@@ -154,6 +154,7 @@ def test_worker_checks_release_info_fields(good_info, data):
 def repo(tmp_path):
 	repo = make_repo(tmp_path / "repo")
 	commit_files(repo, {"mod.conf": "name = pkg\n", "textures/a.png": b"\x89PNG", "big.txt": "x" * 100000,
+			"run.sh": ("exec", "#!/bin/sh\n"),
 			".gitattributes": "big.txt export-ignore\n"})
 	return repo
 
@@ -169,7 +170,8 @@ def test_archive_same_in_sandbox(tmp_path, repo):
 	git_utils.archive_repo(repo.working_dir, "pkg", str(tmp_path / "out" / "b.zip"), 1 << 20, isolate=True)
 	contents = zip_contents(tmp_path / "out" / "b.zip")
 	assert contents == zip_contents(tmp_path / "a.zip")
-	assert sorted(contents) == ["pkg/.gitattributes", "pkg/init.lua", "pkg/mod.conf", "pkg/textures/a.png"]
+	assert sorted(contents) == ["pkg/.gitattributes", "pkg/init.lua", "pkg/mod.conf", "pkg/run.sh", "pkg/textures/a.png"]
+	assert contents["pkg/run.sh"][1] == 0o100755 << 16
 
 
 def test_archive_error_from_sandbox(tmp_path, repo):
@@ -188,15 +190,58 @@ def evil_hardlink(dest, secret):
 	os.link(secret, dest)
 
 
-def evil_outside_prefix(dest, secret):
+def write_zip(dest, files, attr=0o100644 << 16, compress_type=ZIP_DEFLATED):
 	with ZipFile(dest, "w") as zf:
-		zf.writestr("pkg/ok.txt", "")
-		zf.writestr("other/x.txt", "")
+		for name, data in files.items():
+			info = ZipInfo(name)
+			info.external_attr = attr
+			info.compress_type = compress_type
+			zf.writestr(info, data)
+
+
+def evil_outside_prefix(dest, secret):
+	write_zip(dest, {"pkg/ok.txt": "", "other/x.txt": ""})
 
 
 def evil_traversal(dest, secret):
-	with ZipFile(dest, "w") as zf:
-		zf.writestr("pkg/../../x.txt", "")
+	write_zip(dest, {"pkg/../../x.txt": ""})
+
+
+def evil_inner_traversal(dest, secret):
+	write_zip(dest, {"pkg/../other/init.lua": ""})
+
+
+def evil_check_symlink(dest, secret):
+	os.symlink("/", dest.parent / "check")
+	write_zip(dest, {"pkg/../../../../etc/passwd": ""})
+
+
+def evil_backslash(dest, secret):
+	write_zip(dest, {"pkg/..\\x.txt": ""})
+
+
+def evil_duplicate(dest, secret):
+	write_zip(dest, {"pkg/a.txt": "", "pkg/A.txt": ""})
+
+
+def evil_zip_symlink(dest, secret):
+	write_zip(dest, {"pkg/link": "/etc/passwd"}, attr=0o120777 << 16)
+
+
+def evil_stored(dest, secret):
+	write_zip(dest, {"pkg/a.txt": ""}, compress_type=ZIP_STORED)
+
+
+def evil_too_large(dest, secret):
+	write_zip(dest, {"pkg/a.txt": b"\0" * (2 << 20)})
+
+
+def evil_spoofed_size(dest, secret):
+	write_zip(dest, {"pkg/a.txt": b"\0" * (2 << 20)})
+	data = bytearray(dest.read_bytes())
+	header = data.rindex(b"PK\x01\x02")
+	data[header + 24:header + 28] = (100).to_bytes(4, "little")
+	dest.write_bytes(data)
 
 
 def evil_not_zip(dest, secret):
@@ -211,7 +256,15 @@ def evil_missing(dest, secret):
 	(evil_symlink, "not a regular file"),
 	(evil_hardlink, "not a regular file"),
 	(evil_outside_prefix, "outside pkg/"),
-	(evil_traversal, "path traversal"),
+	(evil_traversal, "bad file name"),
+	(evil_inner_traversal, "bad file name"),
+	(evil_check_symlink, "bad file name"),
+	(evil_backslash, "bad file name"),
+	(evil_duplicate, "file twice"),
+	(evil_zip_symlink, "bad file type"),
+	(evil_stored, "bad file type"),
+	(evil_too_large, "larger than its limit"),
+	(evil_spoofed_size, "not valid"),
 	(evil_not_zip, "not valid"),
 	(evil_missing, "missing"),
 ])

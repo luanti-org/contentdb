@@ -8,7 +8,9 @@ import time
 
 import pytest
 
-from sandboxed.sandbox import Limits, Sandbox, run
+from sandboxed import sandbox
+from sandboxed.errors import TaskError
+from sandboxed.sandbox import Limits, Result, Sandbox, SandboxError, run
 
 # Each line runs a command in the sandbox, and prints whether it worked
 ESCAPE_SCRIPT = r'''
@@ -127,3 +129,55 @@ def test_not_isolated():
 	assert result.returncode == 0, result.stderr
 	env = dict(line.split("=", 1) for line in result.stdout.decode().splitlines())
 	assert env == {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/tmp", "LANG": "C.UTF-8", "FOO": "bar"}
+
+
+def test_stderr_over_limit_keeps_stdout():
+	script = "import sys; print('ok'); sys.stderr.write('x' * 100000)"
+	result = run(["python3", "-I", "-c", script], Sandbox(limits=Limits(output_bytes=1000)))
+	assert result.returncode == 0
+	assert result.stdout == b"ok\n"
+	assert len(result.stderr) == 1000
+	assert not result.truncated
+
+
+def test_children_left_holding_pipes_are_killed():
+	marker = "sandbox-test-" + secrets.token_hex(4)
+	sleeper = f"python3 -I -c 'import time; time.sleep(60)' {marker}"
+	start = time.monotonic()
+	result = run(["/bin/sh", "-c", f"{sleeper} & echo done"], isolate=False)
+	assert result.returncode == 0
+	assert result.stdout == b"done\n"
+	assert time.monotonic() - start < 20
+
+	deadline = time.monotonic() + 5
+	while processes_with(marker) and time.monotonic() < deadline:
+		time.sleep(0.1)
+	assert processes_with(marker) == []
+
+
+@pytest.mark.parametrize("command, box", [
+	(["/no/such/command"], Sandbox()),
+	(["/bin/true"], Sandbox(ro_paths=["/no/such/path"])),
+])
+def test_bwrap_failure(command, box):
+	with pytest.raises(SandboxError, match="bwrap failed"):
+		run(command, box)
+
+
+def test_command_failure_is_not_bwrap_failure():
+	result = run(["/bin/sh", "-c", "echo 'bwrap: fake' >&2; exit 1"])
+	assert result.returncode == 1
+	assert result.stderr == b"bwrap: fake\n"
+
+
+def test_run_python_cleans_strings(monkeypatch):
+	def fake_output(output):
+		monkeypatch.setattr(sandbox, "run", lambda *args, **kwargs: Result(0, output, b"", False, False))
+
+	fake_output(b'{"result": {"a\\ud800": ["x\\u0000y", "\\udce9"]}}')
+	assert sandbox.run_python("release-info", {}) == {"a\ufffd": ["x\ufffdy", "\ufffd"]}
+
+	fake_output(b'{"task_error": "bad \\udce9 name"}')
+	with pytest.raises(TaskError) as e:
+		sandbox.run_python("release-info", {})
+	assert e.value.value == "bad \ufffd name"
