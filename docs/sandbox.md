@@ -8,6 +8,21 @@ The code that does this lives in `sandboxed/`, which never imports `app`. It can
 [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) sandbox inside the worker container,
 so that a bug in git, GitPython or our own parsing can't reach the config, the uploads or the database.
 
+`ENABLE_SANDBOX` in `config.cfg` turns it on. Without it, the same commands run directly in the worker.
+
+## What runs in it
+
+- Git commands that fetch (clone, fetch, ls-remote and submodule update) run with network, and can
+  only write to the job's work dir.
+- Checking out a ref runs without network.
+- Each level of submodules is checked without network before it is fetched. This runs
+  `python -m sandboxed submodule-paths` (see [sandboxed/\_\_main\_\_.py](../sandboxed/__main__.py)),
+  which reads `.gitmodules` and returns the paths to fetch. The worker checks those paths again, in
+  case the sandbox was taken over, and runs the loop itself.
+
+Reading the fetched repo (`get_meta`, building the release zip, tag messages and commit lists) still
+runs in the worker for now.
+
 ## What a sandboxed command sees
 
 | Path | What | Access |
@@ -16,6 +31,7 @@ so that a bug in git, GitPython or our own parsing can't reach the config, the u
 | `/etc/ssl` | CA certificates | read-only |
 | `/etc/resolv.conf`, `/etc/hosts` | only with network | read-only |
 | paths it is given | at the same path as outside | read-only, or read-write if asked |
+| `/home/cdb/.venv`, `/home/cdb/sandboxed` | only for `python -m sandboxed` | read-only |
 | `/tmp` | tmpfs, 64 MB by default | read-write |
 | `/dev` | `null`, `zero`, `random`, `urandom` only | read-only |
 | `/proc` | its own processes only | |
