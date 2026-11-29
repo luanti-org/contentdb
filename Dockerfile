@@ -33,7 +33,7 @@ LABEL org.opencontainers.image.licenses=AGPL-3.0-or-later
 RUN addgroup --gid 5123 cdb && \
     adduser --uid 5123 -S cdb -G cdb
 
-RUN apk add --no-cache postgresql-libs git bash unzip libmagic libstdc++
+RUN apk add --no-cache postgresql-libs git bash unzip libmagic libstdc++ bubblewrap
 
 # Writable locations
 RUN mkdir -p /var/cdb/thumbnails /var/cdb/beat && chown -R cdb:cdb /var/cdb

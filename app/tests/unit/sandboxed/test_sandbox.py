@@ -1,0 +1,129 @@
+# ContentDB
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 rubenwardy <rw@rubenwardy>
+
+import os
+import secrets
+import time
+
+import pytest
+
+from sandboxed.sandbox import Limits, Sandbox, run
+
+# Each line runs a command in the sandbox, and prints whether it worked
+ESCAPE_SCRIPT = r'''
+t() { if sh -c "$2" >/dev/null 2>&1; then echo "ALLOWED $1"; else echo "blocked $1"; fi; }
+t read-config    "cat /run/config/config.cfg"
+t see-uploads    "ls /var/cdb/uploads"
+t see-app        "ls /home/cdb/app"
+t see-venv       "ls /home/cdb/.venv"
+t see-etc        "cat /etc/passwd"
+t see-processes  "grep -l py[t]est /proc/[0-9]*/cmdline"
+t write-usr      "touch /usr/x"
+t write-dev      "touch /dev/x"
+t userns         "python3 -I -c 'import os; os.unshare(os.CLONE_NEWUSER)'"
+t mount          "mount -t tmpfs none /tmp"
+t redis          "python3 -I -c 'import socket; socket.create_connection((\"redis\", 6379), timeout=2)'"
+t internet       "python3 -I -c 'import socket; socket.create_connection((\"1.1.1.1\", 80), timeout=2)'"
+t big-tmp        "dd if=/dev/zero of=/tmp/f bs=1M count=32"
+t write-tmp      "touch /tmp/x"
+'''
+
+
+def test_escape():
+	result = run(["/bin/sh", "-c", ESCAPE_SCRIPT], Sandbox(limits=Limits(tmp_bytes=16 << 20)))
+	assert result.returncode == 0, result.stderr
+
+	results = dict(line.split(" ")[::-1] for line in result.stdout.decode().splitlines())
+	assert results.pop("write-tmp") == "ALLOWED"
+	assert {k: v for k, v in results.items() if v != "blocked"} == {}
+	assert len(results) == 13
+
+
+def test_environment_is_cleared():
+	result = run(["/usr/bin/env"], Sandbox(env={"FOO": "bar"}))
+	assert result.returncode == 0, result.stderr
+	env = dict(line.split("=", 1) for line in result.stdout.decode().splitlines())
+	assert env == {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/tmp", "LANG": "C.UTF-8", "FOO": "bar", "PWD": "/tmp"}
+
+
+def test_paths(tmp_path):
+	ro = tmp_path / "ro"
+	rw = tmp_path / "rw"
+	ro.mkdir()
+	rw.mkdir()
+	(ro / "in.txt").write_text("hello")
+
+	script = f"cat {ro}/in.txt > {rw}/out.txt && ! touch {ro}/x 2>/dev/null"
+	result = run(["/bin/sh", "-c", script], Sandbox(ro_paths=[str(ro)], rw_paths=[str(rw)], cwd=str(rw)))
+	assert result.returncode == 0, result.stderr
+	assert (rw / "out.txt").read_text() == "hello"
+	assert not (ro / "x").exists()
+
+
+def test_network():
+	script = "import socket; socket.getaddrinfo('redis', 6379)"
+	assert run(["python3", "-I", "-c", script], Sandbox(network=True)).returncode == 0
+	assert run(["python3", "-I", "-c", script], Sandbox(network=False)).returncode != 0
+
+
+def test_stdin_and_returncode():
+	result = run(["/bin/sh", "-c", "cat; exit 3"], stdin=b"some input")
+	assert result.returncode == 3
+	assert result.stdout == b"some input"
+	assert not result.timed_out
+
+
+def processes_with(marker: str) -> list[str]:
+	found = []
+	for pid in filter(str.isdigit, os.listdir("/proc")):
+		try:
+			with open(f"/proc/{pid}/cmdline", "rb") as f:
+				if marker.encode() in f.read():
+					found.append(pid)
+		except OSError:
+			pass
+	return found
+
+
+@pytest.mark.parametrize("isolate", [True, False])
+def test_timeout_kills_everything(isolate: bool):
+	marker = "sandbox-test-" + secrets.token_hex(4)
+	sleeper = f"python3 -I -c 'import time; time.sleep(60)' {marker}"
+	start = time.monotonic()
+	result = run(["/bin/sh", "-c", f"{sleeper} & {sleeper}"], Sandbox(limits=Limits(seconds=1)), isolate=isolate)
+	assert result.timed_out
+	assert result.returncode is None
+	assert time.monotonic() - start < 10
+
+	deadline = time.monotonic() + 5
+	while processes_with(marker) and time.monotonic() < deadline:
+		time.sleep(0.1)
+	assert processes_with(marker) == []
+
+
+def test_output_is_capped():
+	result = run(["python3", "-I", "-c", "print('x' * 100000)"], Sandbox(limits=Limits(output_bytes=1000)))
+	assert result.returncode == 0
+	assert result.stdout == b"x" * 1000
+	assert result.truncated
+
+
+def test_memory_limit():
+	result = run(["python3", "-I", "-c", "bytearray(512 << 20)"], Sandbox(limits=Limits(memory_bytes=256 << 20)))
+	assert result.returncode != 0
+	assert b"MemoryError" in result.stderr
+
+
+def test_file_size_limit(tmp_path):
+	script = f"dd if=/dev/zero of={tmp_path}/f bs=1M count=4"
+	result = run(["/bin/sh", "-c", script], Sandbox(rw_paths=[str(tmp_path)], limits=Limits(file_bytes=1 << 20)))
+	assert result.returncode != 0
+	assert os.path.getsize(tmp_path / "f") <= 1 << 20
+
+
+def test_not_isolated():
+	result = run(["/usr/bin/env"], Sandbox(env={"FOO": "bar"}), isolate=False)
+	assert result.returncode == 0, result.stderr
+	env = dict(line.split("=", 1) for line in result.stdout.decode().splitlines())
+	assert env == {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/tmp", "LANG": "C.UTF-8", "FOO": "bar"}
