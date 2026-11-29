@@ -38,7 +38,7 @@ def test_clone_recursive(sandbox_calls):
 
 	assert all(isolate for _, isolate, _ in sandbox_calls)
 	commands = {command[1] if command[0] == "git" else command[-1]: network for command, _, network in sandbox_calls}
-	assert commands == {"clone": True, "submodule": True, "submodule-paths": False}
+	assert commands == {"fetch": True, "checkout": False, "submodule": True, "submodule-paths": False}
 
 
 def test_clone_ref(sandbox_calls):
@@ -71,6 +71,26 @@ def local_clone(tmp_path, monkeypatch):
 		with git_utils.clone_repo((tmp_path / "top").as_uri(), ALLOWED_HOSTS, ref, recursive=True):
 			pass
 	return clone
+
+
+@pytest.mark.parametrize("ref", [None, "master"])
+def test_clone_ignores_planted_worktree(tmp_path, local_clone, monkeypatch, ref):
+	make_repo(tmp_path / "top")
+	real_run = sandbox.run
+	planted = []
+
+	def plant(command, box=None, stdin=b"", isolate=True):
+		result = real_run(command, box, stdin, isolate)
+		if command[:2] == ["git", "checkout"]:
+			planted.append(box.cwd)
+			with open(os.path.join(box.cwd, ".git", "config"), "a") as f:
+				f.write("[core]\n\tworktree = /etc\n")
+		return result
+
+	monkeypatch.setattr(sandbox, "run", plant)
+	with git_utils.clone_repo((tmp_path / "top").as_uri(), ALLOWED_HOSTS, ref) as repo:
+		assert planted != []
+		assert repo.working_tree_dir == planted[0]
 
 
 def evil_name(top):

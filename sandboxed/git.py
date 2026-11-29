@@ -15,6 +15,7 @@ import secrets
 import stat
 import tempfile
 import time
+import zlib
 from urllib.parse import urlsplit
 from zipfile import BadZipFile, ZipFile, ZipInfo, ZIP_DEFLATED
 
@@ -25,7 +26,6 @@ from . import sandbox
 from .errors import TaskError, MaliciousContentError
 from .files import get_temp_dir
 from .sandbox import Limits, Sandbox
-from .zip import check_zip_file
 
 GIT_ENV = {
 	"GIT_TERMINAL_PROMPT": "0",
@@ -55,6 +55,9 @@ MAX_ARCHIVE_FILES = 50000
 ZIP_MIN_TIME = 315532800
 # 2107-12-31 23:59:58, the latest
 ZIP_MAX_TIME = 4354819198
+
+# Regular files, 0644 and 0755
+ZIP_FILE_ATTRS = (0o100644 << 16, 0o100755 << 16)
 
 # Seconds before a git network operation is killed
 GIT_TIMEOUT = 15
@@ -268,22 +271,21 @@ def clone_repo(url_str, allowed_hosts: Collection[str], ref=None, recursive=Fals
 		print("Cloning from " + git_url)
 		os.makedirs(git_dir)
 
-		if ref is None:
-			_run_git(["clone", "--depth=1", "--", git_url, git_dir], GIT_FETCH_TIMEOUT, isolate=isolate, network=True,
-					work_dir=git_dir)
-			repo = git.Repo(git_dir)
-			repo.git.update_environment(**GIT_ENV)
-		else:
-			assert ref != ""
+		assert ref != ""
 
-			repo = git.Repo.init(git_dir)
-			repo.git.update_environment(**GIT_ENV)
-			origin = repo.create_remote("origin", url=git_url)
-			assert origin.exists()
+		# Made before anything is fetched, so that what the fetch writes can't change where the repo is
+		repo = git.Repo.init(git_dir)
+		repo.git.update_environment(**GIT_ENV)
+		origin = repo.create_remote("origin", url=git_url)
+		assert origin.exists()
+		if ref is None:
+			_run_git(["fetch", "--depth=1", "origin", "HEAD"], GIT_FETCH_TIMEOUT, cwd=git_dir, isolate=isolate,
+					network=True, work_dir=git_dir)
+		else:
 			_run_git(["fetch", "origin"], GIT_FETCH_TIMEOUT, cwd=git_dir, isolate=isolate, network=True,
 					work_dir=git_dir)
-			_run_git(["checkout", "--end-of-options", ref, "--"], GIT_FETCH_TIMEOUT, cwd=git_dir, isolate=isolate,
-					work_dir=git_dir)
+		_run_git(["checkout", "--end-of-options", ref or "FETCH_HEAD", "--"], GIT_FETCH_TIMEOUT, cwd=git_dir,
+				isolate=isolate, work_dir=git_dir)
 
 		if recursive:
 			_update_submodules(git_dir, git_dir, allowed_hosts, time.monotonic() + GIT_FETCH_TIMEOUT, isolate)
@@ -301,7 +303,7 @@ def clone_repo(url_str, allowed_hosts: Collection[str], ref=None, recursive=Fals
 	finally:
 		shutil.rmtree(git_dir, ignore_errors=True)
 
-	raise TaskError(err.replace("Cloning into '" + git_dir + "'...", "").strip())
+	raise TaskError(err.strip())
 
 
 def get_latest_commit(git_url, allowed_hosts: Collection[str], ref_name=None, *, isolate: bool = True):
@@ -490,7 +492,7 @@ def create_archive(repo_dir: str, prefix: str, dest_path: str, max_size: int):
 
 					info = ZipInfo(prefix + "/" + name, date_time)
 					info.compress_type = ZIP_DEFLATED
-					info.external_attr = (0o100755 if mode == "100755" else 0o100644) << 16
+					info.external_attr = ZIP_FILE_ATTRS[1] if mode == "100755" else ZIP_FILE_ATTRS[0]
 
 					with zf.open(info, "w") as out:
 						while chunk := f.read(1024 * 1024):
@@ -505,7 +507,7 @@ def create_archive(repo_dir: str, prefix: str, dest_path: str, max_size: int):
 
 
 # The sandbox may have been taken over, so check the zip it made before it is used
-def _check_archive(dest_path: str, prefix: str):
+def _check_archive(dest_path: str, prefix: str, max_size: int):
 	try:
 		st = os.lstat(dest_path)
 	except FileNotFoundError:
@@ -513,13 +515,36 @@ def _check_archive(dest_path: str, prefix: str):
 	if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
 		raise MaliciousContentError("The zip made from Git is not a regular file")
 
+	# Only what create_archive makes. Names are checked as text, as the sandbox could plant symlinks next to the zip.
 	try:
 		with ZipFile(dest_path) as zf:
-			check_zip_file(os.path.join(os.path.dirname(dest_path), "check"), zf)
-			for name in zf.namelist():
-				if not name.startswith(prefix + "/"):
+			infos = zf.infolist()
+			if len(infos) > MAX_ARCHIVE_FILES:
+				raise MaliciousContentError(f"The zip made from Git has too many files: {len(infos)}")
+
+			seen: Set[str] = set()
+			total_size = 0
+			for info in infos:
+				name = info.filename
+				parts = name.split("/")
+				if parts[0] != prefix or len(parts) < 2:
 					raise MaliciousContentError(f"The zip made from Git has a file outside {prefix}/: {name!r:.200}")
-	except BadZipFile as e:
+				if re.search(r"[\x00-\x1f\x7f\\]", name) or any(part in ("", ".", "..") for part in parts):
+					raise MaliciousContentError(f"The zip made from Git has a bad file name: {name!r:.200}")
+				if name.lower() in seen:
+					raise MaliciousContentError(f"The zip made from Git has a file twice: {name!r:.200}")
+				seen.add(name.lower())
+				if info.external_attr not in ZIP_FILE_ATTRS or info.compress_type != ZIP_DEFLATED or \
+						info.flag_bits & 0x1:
+					raise MaliciousContentError(f"The zip made from Git has a bad file type: {name!r:.200}")
+
+				# Reading checks the CRCs, and counts what was actually stored rather than the sizes it claims
+				with zf.open(info) as f:
+					while chunk := f.read(1024 * 1024):
+						total_size += len(chunk)
+						if total_size > max_size:
+							raise MaliciousContentError("The zip made from Git is larger than its limit")
+	except (BadZipFile, zlib.error, EOFError) as e:
 		raise MaliciousContentError(f"The zip made from Git is not valid: {e}") from e
 
 
@@ -534,7 +559,7 @@ def archive_repo(repo_dir: str, prefix: str, dest_path: str, max_size: int, *, i
 				{"repo_dir": repo_dir, "prefix": prefix, "dest_path": dest_path, "max_size": max_size},
 				Sandbox(ro_paths=[repo_dir], rw_paths=[os.path.dirname(dest_path)],
 						limits=Limits(seconds=ARCHIVE_TIMEOUT, file_bytes=ARCHIVE_FILE_SIZE)))
-		_check_archive(dest_path, prefix)
+		_check_archive(dest_path, prefix, max_size)
 	except BaseException:
 		with contextlib.suppress(OSError):
 			os.remove(dest_path)
