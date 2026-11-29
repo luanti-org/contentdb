@@ -25,6 +25,7 @@ x-test: &test
     - "./utils/test/config.cfg:/run/config/config.cfg:ro"
     # Test the working tree without rebuilding the image
     - "./app:/home/cdb/app:ro"
+    - "./sandboxed:/home/cdb/sandboxed:ro"
     - "./utils:/home/cdb/utils:ro"
     - "./migrations:/home/cdb/migrations:ro"
   tmpfs:
