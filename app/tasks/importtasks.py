@@ -26,8 +26,11 @@ from app.utils.files import get_temp_dir
 from app.utils.misc import random_string, truncate_string
 from app.utils.models import post_bot_message, add_system_notification, add_system_audit_log, \
 	get_games_from_list, add_audit_log
-from app.utils.git import clone_repo, create_archive, get_latest_tag, get_latest_commit, get_release_notes
-from sandboxed.luanticheck import build_tree, LuantiCheckError, ContentType, PackageTreeNode
+from app.utils.git import clone_repo, create_archive, get_latest_tag, get_latest_commit, get_release_notes, \
+	get_head_commit, sandbox_enabled
+from sandboxed.luanticheck import build_tree, LuantiCheckError, ContentType
+from sandboxed.release import ReleaseInfo, get_release_info
+from sandboxed.sandbox import SandboxError
 from .webhooktasks import post_discord_webhook
 from app import app
 from app.domain.DomainError import DomainError
@@ -169,24 +172,37 @@ def apply_cdb_json(package: Package, data: Any):
 	do_edit_package(package.author, package, False, False, data, "Post release hook")
 
 
-def post_release_check_update(self, release: PackageRelease, path):
-	tree: PackageTreeNode = build_tree(path, expected_type=ContentType[release.package.type.name],
-			author=release.package.author.username, name=release.package.name)
+def get_allowed_languages() -> set[str]:
+	allowed_languages = set([x[0] for x in db.session.query(Language.id).all()])
+	allowed_languages.discard("en")
+	return allowed_languages
 
-	if tree.name is not None and release.package.name != tree.name and tree.type == ContentType.MOD:
+
+def read_release_files(path: str, package: Package, allowed_languages: set[str], *, strict: bool = True,
+		isolate: bool) -> ReleaseInfo:
+	return get_release_info(path, ContentType[package.type.name], author=package.author.username, name=package.name,
+			strict=strict, allowed_languages=allowed_languages, fallback_title=package.title,
+			fallback_desc=package.short_desc, isolate=isolate)
+
+
+def post_release_check_update(self, release: PackageRelease, path, *, isolate: bool):
+	allowed_languages = get_allowed_languages()
+	info = read_release_files(path, release.package, allowed_languages, isolate=isolate)
+
+	if info.name is not None and release.package.name != info.name and info.type == ContentType.MOD.name:
 		raise LuantiCheckError(f"Package name ({release.package.name}) does not match the name of the content in "
-							   f"the release ({tree.name}). Either change the package name on ContentDB or the "
+							   f"the release ({info.name}). Either change the package name on ContentDB or the "
 							   f"name in the .conf of the content. Then make a new release")
 
 	cache: dict[str, MetaPackage] = {}
 	def get_meta_packages(names):
 		return [ MetaPackage.GetOrCreate(x, cache) for x in names ]
 
-	provides = tree.get_mod_names()
+	provides = set(info.mod_names)
 
 	package = release.package
-	if not package.approved:
-		tree.check_for_legacy_files()
+	if not package.approved and info.legacy_error is not None:
+		raise LuantiCheckError(info.legacy_error)
 
 	old_provided_names = set([x.name for x in package.provides])
 	package.provides.clear()
@@ -211,14 +227,14 @@ def post_release_check_update(self, release: PackageRelease, path):
 				post_discord_webhook.delay(package.author.display_name, discord_msg, True,
 					package.title, package.short_desc, package.get_thumb_url(2, True, "png"))
 
-	package.provides.extend(get_meta_packages(tree.get_mod_names()))
+	package.provides.extend(get_meta_packages(info.mod_names))
 
 	# Delete all mod name dependencies
 	package.dependencies.filter(Dependency.meta_package != None).delete()
 
 	# Get raw dependencies
-	depends = tree.fold("meta", "depends")
-	optional_depends = tree.fold("meta", "optional_depends")
+	depends = set(info.depends)
+	optional_depends = set(info.optional_depends)
 
 	# Filter out provides
 	for mod in provides:
@@ -230,7 +246,7 @@ def post_release_check_update(self, release: PackageRelease, path):
 		deps = ", ".join(depends)
 		raise LuantiCheckError("Game has unresolved hard dependencies: " + deps)
 
-	if package.state != PackageState.APPROVED and tree.find_license_file() is None:
+	if package.state != PackageState.APPROVED and not info.has_license:
 		raise LuantiCheckError(
 			"You need to add a LICENSE.txt/.md file to your package. See the 'Copyright Guide' for more info")
 
@@ -242,25 +258,22 @@ def post_release_check_update(self, release: PackageRelease, path):
 		db.session.add(Dependency(package, meta=meta, optional=True))
 
 	# Read translations
-	update_translations(package, tree)
+	update_translations(package, info, allowed_languages)
 
 	# Update min/max
-	if tree.meta.get("min_minetest_version"):
-		release.min_rel = LuantiRelease.get(tree.meta["min_minetest_version"], None)
+	if info.min_version:
+		release.min_rel = LuantiRelease.get(info.min_version, None)
 
-	if tree.meta.get("max_minetest_version"):
-		release.max_rel = LuantiRelease.get(tree.meta["max_minetest_version"], None)
+	if info.max_version:
+		release.max_rel = LuantiRelease.get(info.max_version, None)
 
-	try:
-		with open(os.path.join(tree.baseDir, ".cdb.json"), "r") as f:
-			data = json.loads(f.read())
-			apply_cdb_json(package, data)
-	except DomainError as e:
-		raise TaskError("Whilst applying .cdb.json: " + e.message) from e
-	except JSONDecodeError as e:
-		raise TaskError("Whilst reading .cdb.json: " + str(e)) from e
-	except IOError:
-		pass
+	if info.cdb_json is not None:
+		if "error" in info.cdb_json:
+			raise TaskError("Whilst reading .cdb.json: " + info.cdb_json["error"])
+		try:
+			apply_cdb_json(package, info.cdb_json["value"])
+		except DomainError as e:
+			raise TaskError("Whilst applying .cdb.json: " + e.message) from e
 
 	# Build release notes from git log. Zip releases reach here too, with a commit hash given through the API, so
 	# git access must be checked
@@ -273,27 +286,25 @@ def post_release_check_update(self, release: PackageRelease, path):
 		# Gracefully just skip making release notes
 		app.logger.warning("Unable to make release notes", exc_info=True)
 
-	release.uses_insecure_env = tree.lua_includes_string("request_insecure_environment")
-	release.uses_http_api = tree.lua_includes_string("request_http_api")
+	release.uses_insecure_env = info.uses_insecure_env
+	release.uses_http_api = info.uses_http_api
 
 	# Update game support
 	if package.type == PackageType.MOD or package.type == PackageType.TXP:
 		game_is_supported = {}
-		if "supported_games" in tree.meta:
-			for game in get_games_from_list(db.session, tree.meta["supported_games"]):
-				game_is_supported[game.id] = True
+		for game in get_games_from_list(db.session, info.supported_games):
+			game_is_supported[game.id] = True
 
-			has_star = any(map(lambda x: x.strip() == "*", tree.meta["supported_games"]))
-			if has_star:
-				if package.type == PackageType.TXP or \
-					package.supported_games.filter(and_(
-						PackageGameSupport.confidence == 1, PackageGameSupport.supports == True)).count() > 0:
-					raise TaskError("The package depends on a game-specific mod, and so cannot support all games.")
+		has_star = any(map(lambda x: x.strip() == "*", info.supported_games))
+		if has_star:
+			if package.type == PackageType.TXP or \
+				package.supported_games.filter(and_(
+					PackageGameSupport.confidence == 1, PackageGameSupport.supports == True)).count() > 0:
+				raise TaskError("The package depends on a game-specific mod, and so cannot support all games.")
 
-				package.supports_all_games = True
-		if "unsupported_games" in tree.meta:
-			for game in get_games_from_list(db.session, tree.meta["unsupported_games"]):
-				game_is_supported[game.id] = False
+			package.supports_all_games = True
+		for game in get_games_from_list(db.session, info.unsupported_games):
+			game_is_supported[game.id] = False
 
 		game_support_set(db.session, package, game_is_supported, 10)
 		if package.type == PackageType.MOD:
@@ -301,14 +312,12 @@ def post_release_check_update(self, release: PackageRelease, path):
 			if len(errors) != 0:
 				raise TaskError("Error validating game support:\n\n" + "\n".join([f"- {x}" for x in errors]))
 
-	return tree
+	return info
 
 
-def update_translations(package: Package, tree: PackageTreeNode):
-	allowed_languages = set([x[0] for x in db.session.query(Language.id).all()])
-	allowed_languages.discard("en")
+def update_translations(package: Package, info: ReleaseInfo, allowed_languages: set[str]):
 	conn = db.session.connection()
-	for language in tree.get_supported_languages():
+	for language in info.languages:
 		if language not in allowed_languages:
 			continue
 
@@ -322,15 +331,20 @@ def update_translations(package: Package, tree: PackageTreeNode):
 		)
 		conn.execute(stmt)
 
-	raw_translations = tree.get_translations(tree.get("textdomain", tree.name), allowed_languages=allowed_languages)
-	for raw_translation in raw_translations:
+	if info.translations_error is not None:
+		raise LuantiCheckError(info.translations_error)
+
+	for lang, title, short_desc in info.translations:
+		if lang not in allowed_languages:
+			continue
+
 		to_update: dict[Any, Any] = {
-			"title": truncate_string(raw_translation.entries.get(tree.get("title", package.title)), 100),
-			"short_desc": truncate_string(raw_translation.entries.get(tree.get("description", package.short_desc)), 200),
+			"title": truncate_string(title, 100),
+			"short_desc": truncate_string(short_desc, 200),
 		}
 
 		PackageTranslation.query \
-			.filter_by(package_id=package.id, language_id=raw_translation.language) \
+			.filter_by(package_id=package.id, language_id=lang) \
 			.update(to_update)
 
 
@@ -385,7 +399,7 @@ def check_zip_release(self, id, causer_id: int | None = None):
 		path = release.file_path
 		with get_temp_dir() as temp:
 			safe_extract_zip(temp, path)
-			post_release_check_update(self, release, temp)
+			post_release_check_update(self, release, temp, isolate=False)
 
 			release.task_id = None
 			release.calculate_file_size_bytes()
@@ -438,12 +452,9 @@ def import_languages(self, id, path):
 			raise TaskError("Release contains malicious content, reported to staff") from err
 
 		try:
-			tree: PackageTreeNode = build_tree(temp,
-					expected_type=ContentType[release.package.type.name],
-					author=release.package.author.username,
-					name=release.package.name,
-					strict=False)
-			update_translations(release.package, tree)
+			allowed_languages = get_allowed_languages()
+			info = read_release_files(temp, release.package, allowed_languages, strict=False, isolate=False)
+			update_translations(release.package, info, allowed_languages)
 			db.session.commit()
 		except (LuantiCheckError, TaskError, DomainError) as err:
 			db.session.rollback()
@@ -470,8 +481,8 @@ def make_vcs_release(self, id, branch, causer_id: int | None = None):
 
 		with get_temp_dir() as tmp_dir:
 			with clone_repo(release.package.repo, ref=branch, recursive=True) as repo:
-				release.commit_hash = repo.head.object.hexsha
-				post_release_check_update(self, release, repo.working_tree_dir)
+				release.commit_hash = get_head_commit(repo.working_tree_dir)
+				post_release_check_update(self, release, repo.working_tree_dir, isolate=sandbox_enabled())
 
 				filename = random_string(10) + ".zip"
 				dest_path = os.path.join(tmp_dir, filename)
@@ -499,6 +510,9 @@ def make_vcs_release(self, id, branch, causer_id: int | None = None):
 				return release.upload_path
 	except MaliciousContentError as err:
 		raise handle_malicious_release(self, release, causer_id, f"Git: {err.reason}") from err
+	except SandboxError as err:
+		app.logger.error("Sandbox failed whilst making a release", exc_info=True)
+		raise fail_release(self.request.id, release, "Unable to read the package, please ask an admin") from err
 	except (LuantiCheckError, TaskError, DomainError, SoftTimeLimitExceeded) as err:
 		if isinstance(err, SoftTimeLimitExceeded):
 			error_message = TIMED_OUT_MESSAGE

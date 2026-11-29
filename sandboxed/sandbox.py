@@ -16,6 +16,7 @@ from dataclasses import dataclass, field, replace
 from typing import IO, Any, Mapping, Optional, Sequence
 
 from .errors import MaliciousContentError, TaskError
+from .luanticheck import LuantiCheckError
 
 SYSTEM_DIRS = ["/usr", "/lib", "/bin", "/sbin", "/etc/ssl"]
 NETWORK_FILES = ["/etc/resolv.conf", "/etc/hosts"]
@@ -30,6 +31,9 @@ MAX_ERROR_LENGTH = 2000
 
 class SandboxError(Exception):
 	pass
+
+
+ERRORS = {"task_error": TaskError, "malicious": MaliciousContentError, "check_error": LuantiCheckError}
 
 
 @dataclass
@@ -105,12 +109,20 @@ def sandbox_env(box: Sandbox) -> dict[str, str]:
 	return {"PATH": DEFAULT_PATH, "HOME": TMP, "LANG": "C.UTF-8", **box.env}
 
 
+# Never above the current hard limit, which a command run inside a sandbox can't raise
+def _lower_limit(kind: int, value: int):
+	hard = resource.getrlimit(kind)[1]
+	if hard != resource.RLIM_INFINITY:
+		value = min(value, hard)
+	resource.setrlimit(kind, (value, value))
+
+
 def set_limits(limits: Limits):
 	def apply():
-		resource.setrlimit(resource.RLIMIT_AS, (limits.memory_bytes, limits.memory_bytes))
-		resource.setrlimit(resource.RLIMIT_FSIZE, (limits.file_bytes, limits.file_bytes))
-		resource.setrlimit(resource.RLIMIT_NOFILE, (limits.open_files, limits.open_files))
-		resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+		_lower_limit(resource.RLIMIT_AS, limits.memory_bytes)
+		_lower_limit(resource.RLIMIT_FSIZE, limits.file_bytes)
+		_lower_limit(resource.RLIMIT_NOFILE, limits.open_files)
+		_lower_limit(resource.RLIMIT_CORE, 0)
 	return apply
 
 
@@ -203,13 +215,12 @@ def run_python(entry: str, args: Mapping[str, Any], box: Optional[Sandbox] = Non
 		if not isinstance(output, dict) or len(output) != 1:
 			raise ValueError()
 		[(kind, value)] = output.items()
-	except ValueError:
+	except (ValueError, RecursionError):
 		raise SandboxError(f"{entry} failed with exit code {result.returncode}: " +
 				result.stderr[-MAX_ERROR_LENGTH:].decode(errors="replace")) from None
 
 	if kind == "result":
 		return value
-	elif kind in ("task_error", "malicious") and isinstance(value, str):
-		error = TaskError if kind == "task_error" else MaliciousContentError
-		raise error(value[:MAX_ERROR_LENGTH])
+	elif kind in ERRORS and isinstance(value, str):
+		raise ERRORS[kind](value[:MAX_ERROR_LENGTH])
 	raise SandboxError(f"{entry} returned an unknown result: {kind!r}")

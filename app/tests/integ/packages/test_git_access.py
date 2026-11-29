@@ -364,7 +364,7 @@ def test_zip_release_notes_require_git_access(client, git_access, monkeypatch, t
 	(tmp_path / "init.lua").write_text("")
 	(tmp_path / "LICENSE.txt").write_text("MIT")
 	release = PackageRelease.query.filter_by(package_id=package.id, name="v2").one()
-	importtasks.post_release_check_update(None, release, str(tmp_path))
+	importtasks.post_release_check_update(None, release, str(tmp_path), isolate=False)
 
 	if makes_notes:
 		get_release_notes.assert_called_once_with(package.repo, "a" * 40, "b" * 40)

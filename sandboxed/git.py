@@ -16,7 +16,7 @@ import stat
 import tempfile
 import time
 from urllib.parse import urlsplit
-from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
+from zipfile import BadZipFile, ZipFile, ZipInfo, ZIP_DEFLATED
 
 from git import GitCommandError
 from git.util import remove_password_if_present
@@ -25,6 +25,7 @@ from . import sandbox
 from .errors import TaskError, MaliciousContentError
 from .files import get_temp_dir
 from .sandbox import Limits, Sandbox
+from .zip import check_zip_file
 
 GIT_ENV = {
 	"GIT_TERMINAL_PROMPT": "0",
@@ -64,13 +65,17 @@ GIT_MEMORY = 4 << 30
 GIT_FILE_SIZE = 2 << 30
 GIT_OUTPUT = 64 << 20
 
+ARCHIVE_TIMEOUT = 300
+ARCHIVE_FILE_SIZE = 400 << 20
 
-# Runs git in a sandbox that can only write to work_dir, with network if asked for.
+
+# Runs git in a sandbox that can only write to work_dir and read read_dir, with network if asked for.
 # Not isolated when `isolate` is False, but git's helper processes are still killed on timeout.
 def _run_git(args: List[str], timeout: float, cwd: Optional[str] = None, input: Optional[str] = None, *,
-		isolate: bool = False, network: bool = False, work_dir: Optional[str] = None) -> str:
+		isolate: bool = False, network: bool = False, work_dir: Optional[str] = None, read_dir: Optional[str] = None) -> str:
 	command = remove_password_if_present(["git"] + args)
-	box = Sandbox(network=network, rw_paths=[work_dir] if work_dir else [], cwd=cwd,
+	box = Sandbox(network=network, rw_paths=[work_dir] if work_dir else [], ro_paths=[read_dir] if read_dir else [],
+			cwd=cwd,
 			env={**GIT_ENV, "LANGUAGE": "C", "LC_ALL": "C"},
 			limits=Limits(seconds=timeout, memory_bytes=GIT_MEMORY, file_bytes=GIT_FILE_SIZE, output_bytes=GIT_OUTPUT))
 	stdin = b"" if input is None else input.encode("utf-8", "surrogateescape")
@@ -446,6 +451,14 @@ def _check_case_collisions(names: List[str]):
 		seen[name.lower()] = name
 
 
+def get_head_commit(repo_dir: str, *, isolate: bool = True) -> str:
+	commit = _run_git(["rev-parse", "--verify", "HEAD^{commit}"], GIT_TIMEOUT, cwd=repo_dir, isolate=isolate,
+			read_dir=repo_dir).strip()
+	if not re.fullmatch(r"[0-9a-f]{40}", commit):
+		raise TaskError(f"Unexpected commit hash: {commit!r:.100}")
+	return commit
+
+
 # Zips the repo and its checked out submodules, like git archive.
 # Throws `TaskError` on failure, without leaving a file at dest_path.
 def create_archive(repo_dir: str, prefix: str, dest_path: str, max_size: int):
@@ -487,5 +500,42 @@ def create_archive(repo_dir: str, prefix: str, dest_path: str, max_size: int):
 							out.write(chunk)
 	except BaseException:
 		with contextlib.suppress(FileNotFoundError):
+			os.remove(dest_path)
+		raise
+
+
+# The sandbox may have been taken over, so check the zip it made before it is used
+def _check_archive(dest_path: str, prefix: str):
+	try:
+		st = os.lstat(dest_path)
+	except FileNotFoundError:
+		raise MaliciousContentError("The zip made from Git is missing") from None
+	if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+		raise MaliciousContentError("The zip made from Git is not a regular file")
+
+	try:
+		with ZipFile(dest_path) as zf:
+			check_zip_file(os.path.join(os.path.dirname(dest_path), "check"), zf)
+			for name in zf.namelist():
+				if not name.startswith(prefix + "/"):
+					raise MaliciousContentError(f"The zip made from Git has a file outside {prefix}/: {name!r:.200}")
+	except BadZipFile as e:
+		raise MaliciousContentError(f"The zip made from Git is not valid: {e}") from e
+
+
+# Like create_archive, in a sandbox that can only read the repo and write next to dest_path if `isolate`
+def archive_repo(repo_dir: str, prefix: str, dest_path: str, max_size: int, *, isolate: bool = True):
+	if not isolate:
+		create_archive(repo_dir, prefix, dest_path, max_size)
+		return
+
+	try:
+		sandbox.run_python("archive",
+				{"repo_dir": repo_dir, "prefix": prefix, "dest_path": dest_path, "max_size": max_size},
+				Sandbox(ro_paths=[repo_dir], rw_paths=[os.path.dirname(dest_path)],
+						limits=Limits(seconds=ARCHIVE_TIMEOUT, file_bytes=ARCHIVE_FILE_SIZE)))
+		_check_archive(dest_path, prefix)
+	except BaseException:
+		with contextlib.suppress(OSError):
 			os.remove(dest_path)
 		raise
