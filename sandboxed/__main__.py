@@ -15,7 +15,7 @@ from .git_common import git_error_message
 from .impl import git, release
 
 ENTRIES: Dict[str, Callable[[Dict[str, Any]], Any]] = {
-	"submodule-paths": lambda args: git.read_submodule_paths(args["repo_dir"], args["allowed_hosts"]),
+	"submodules": lambda args: git.read_submodules(args["repo_dir"], args["allowed_hosts"]),
 	"release-info": release.read_release_json,
 	"archive": lambda args: git.create_archive(args["repo_dir"], args["prefix"], args["dest_path"], args["max_size"]),
 }

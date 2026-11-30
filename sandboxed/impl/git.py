@@ -21,7 +21,7 @@ from ..git_common import (
 	MAX_ARCHIVE_FILES,
 	ZIP_FILE_ATTRS,
 	check_submodule_path,
-	generate_git_url,
+	check_submodule_url,
 	run_git,
 )
 
@@ -66,20 +66,6 @@ def _check_submodule_name(name: str):
 		raise TaskError(f"Submodule name is not allowed: {name!r}")
 
 
-def _check_submodule_url(path: str, url: str, allowed_hosts: Collection[str]):
-	# Option injection and git's transport helpers such as ext::
-	# file: URLs aren't included, as `git submodule add` with a local path makes one by accident
-	if url.startswith("-") or re.match(r"[A-Za-z][A-Za-z0-9+.-]*::", url) is not None:
-		raise MaliciousContentError(f"Submodule '{path}' has a URL that is not allowed: {url!r}")
-
-	if not url.startswith("https://"):
-		raise TaskError(f"Submodule '{path}' has a URL that doesn't use https://: {url!r}")
-
-	expected = generate_git_url(url, allowed_hosts)
-	if url != expected:
-		raise TaskError(f"Submodule '{path}' has a URL that is not allowed: {url!r}. Please use {expected!r} instead.")
-
-
 def _check_submodules(modules: Dict[str, Dict[str, str]], allowed_hosts: Collection[str]) -> List[str]:
 	paths = []
 	seen: Set[str] = set()
@@ -95,33 +81,44 @@ def _check_submodules(modules: Dict[str, Dict[str, str]], allowed_hosts: Collect
 			raise TaskError(f"Submodule path is used twice: {path!r}")
 		seen.add(path.lower())
 
-		_check_submodule_url(path, url, allowed_hosts)
+		check_submodule_url(path, url, allowed_hosts)
 		paths.append(path)
 
 	return paths
 
 
-def _ls_files(repo_dir: str) -> List[Tuple[str, str]]:
+# (mode, object hash, path) for each entry in the index
+def _ls_stage(repo_dir: str) -> List[Tuple[str, str, str]]:
 	ret = []
 	for entry in filter(None, _git_in(repo_dir).ls_files("-z", "--stage").split("\0")):
 		info, _, path = entry.partition("\t")
-		ret.append((info.split(" ")[0], path))
+		mode, object_hash = info.split(" ")[:2]
+		ret.append((mode, object_hash, path))
 	return ret
 
 
-def _get_gitlinks(repo_dir: str) -> Set[str]:
-	return {path for mode, path in _ls_files(repo_dir) if mode == "160000"}
+def _ls_files(repo_dir: str) -> List[Tuple[str, str]]:
+	return [(mode, path) for mode, _, path in _ls_stage(repo_dir)]
 
 
-# The paths of the submodules to fetch in repo_dir, after checking them. Runs in the sandbox, see __main__.py.
-def read_submodule_paths(repo_dir: str, allowed_hosts: Collection[str]) -> List[str]:
+# The commit of each submodule path
+def _get_gitlinks(repo_dir: str) -> Dict[str, str]:
+	return {path: object_hash for mode, object_hash, path in _ls_stage(repo_dir) if mode == "160000"}
+
+
+# The submodules to fetch in repo_dir, after checking them, as {path, url, commit}. Runs in the sandbox, see
+# __main__.py. Like `git submodule update`, skips the ones with update = none.
+def read_submodules(repo_dir: str, allowed_hosts: Collection[str]) -> List[Dict[str, str]]:
 	modules = _read_gitmodules(repo_dir)
 	if len(modules) == 0:
 		return []
 
 	gitlinks = _get_gitlinks(repo_dir)
-	return _check_submodules({name: fields for name, fields in modules.items()
-			if fields.get("path") in gitlinks}, allowed_hosts)
+	modules = {name: fields for name, fields in modules.items()
+			if fields.get("path") in gitlinks and fields.get("update") != "none"}
+	_check_submodules(modules, allowed_hosts)
+	return [{"path": fields["path"], "url": fields["url"], "commit": gitlinks[fields["path"]]}
+			for fields in modules.values()]
 
 
 # Dirs are queried with a trailing slash, as that is how `dir/` patterns match, like in git archive

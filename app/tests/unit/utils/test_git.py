@@ -11,8 +11,8 @@ import pytest
 from app.tasks import TaskError
 from app.tasks.importtasks import get_meta_impl
 from sandboxed import git as git_utils
-from sandboxed.impl import git as impl_git
 from app.utils.git import get_latest_tag, get_latest_commit, clone_repo, get_commit_list
+from app.tests.unit.utils.test_git_hardening import skip_submodule_url_check
 
 test_repo = "https://codeberg.org/rubenwardy/testmod"
 test_private_repo = "https://github.com/luanti-org/discussions"
@@ -129,7 +129,7 @@ def symlink_repo(tmp_path, monkeypatch):
 def allow_local_clones(monkeypatch):
 	# Allow cloning from local paths, including submodules
 	monkeypatch.setattr(git_utils, "generate_git_url", lambda url, allowed_hosts: url)
-	monkeypatch.setattr(impl_git, "_check_submodule_url", lambda path, url, allowed_hosts: None)
+	skip_submodule_url_check(monkeypatch)
 	monkeypatch.setitem(git_utils.GIT_ENV, "GIT_ALLOW_PROTOCOL", "file")
 
 

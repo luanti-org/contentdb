@@ -16,13 +16,22 @@ can't reach the config, the uploads or the database.
 
 ## What runs in it
 
-- Git commands that fetch (clone, fetch, ls-remote and submodule update) run with network, and can
-  only write to the job's work dir.
+- Git commands that fetch (fetch and ls-remote) run with network, and can only write to the repo
+  they fetch into. The worker makes that repo with `git init` first, so the fetch never reads git
+  state that a step without network wrote.
 - Checking out a ref runs without network.
-- Each level of submodules is checked without network before it is fetched. This runs
-  `python -m sandboxed submodule-paths` (see [sandboxed/\_\_main\_\_.py](../sandboxed/__main__.py)),
-  which reads `.gitmodules` and returns the paths to fetch. The worker checks those paths again, in
-  case the sandbox was taken over, and runs the loop itself.
+- Submodules are fetched one level at a time, with the worker running the loop:
+  - `python -m sandboxed submodules` (see [sandboxed/\_\_main\_\_.py](../sandboxed/__main__.py)) runs
+    without network. It reads `.gitmodules` and the index, checks the names, paths and URLs, and
+    returns the path, URL and commit of each submodule.
+  - The worker checks them again, in case the sandbox was taken over: the path, that the URL is an
+    allowed https URL, and that the commit is a commit hash.
+  - The checkout leaves an empty folder for each submodule. The worker checks that it is still an
+    empty folder with no links on the way, makes a new repo in it with the checked URL, and fetches
+    only the commit into it. Servers that only speak git's protocol v0 can't fetch a single commit,
+    so for them it fetches every branch instead.
+  - The commit is then checked out without network. `git submodule update` isn't used, as it would
+    check out with network and use whatever the checkout left in `.git/modules` and `.git/config`.
 
 - Making a release from Git runs without network, with the repo read-only:
   - `git rev-parse` reads the commit hash, which the worker checks is a commit hash.

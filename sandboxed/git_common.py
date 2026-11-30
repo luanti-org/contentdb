@@ -92,6 +92,20 @@ def generate_git_url(urlstr: str, allowed_hosts: Collection[str]) -> str:
 	return "https://" + url.hostname + url.path
 
 
+def check_submodule_url(path: str, url: str, allowed_hosts: Collection[str]):
+	# Option injection and git's transport helpers such as ext::
+	# file: URLs aren't included, as `git submodule add` with a local path makes one by accident
+	if url.startswith("-") or re.match(r"[A-Za-z][A-Za-z0-9+.-]*::", url) is not None:
+		raise MaliciousContentError(f"Submodule '{path}' has a URL that is not allowed: {url!r}")
+
+	if not url.startswith("https://"):
+		raise TaskError(f"Submodule '{path}' has a URL that doesn't use https://: {url!r}")
+
+	expected = generate_git_url(url, allowed_hosts)
+	if url != expected:
+		raise TaskError(f"Submodule '{path}' has a URL that is not allowed: {url!r}. Please use {expected!r} instead.")
+
+
 def check_submodule_path(path: str):
 	parts = path.split("/")
 	if path.startswith("-") or any(part == ".." or part.lower() == ".git" for part in parts):
