@@ -4,9 +4,13 @@ The worker handles untrusted content: it clones package repos, reads their files
 zips. Code: [sandboxed/sandbox.py](../sandboxed/sandbox.py). Tests:
 [app/tests/unit/sandboxed/test_sandbox.py](../app/tests/unit/sandboxed/test_sandbox.py).
 
-The code that does this lives in `sandboxed/`, which never imports `app`. It can run in a
-[bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) sandbox inside the worker container,
-so that a bug in git, GitPython or our own parsing can't reach the config, the uploads or the database.
+The code that does this lives in `sandboxed/`, which never imports `app`. Host-side entrypoints and
+shared types live at the top level of `sandboxed/`, while the implementations that read untrusted
+content live in `sandboxed/impl/` (enforced by
+[test_imports.py](../app/tests/unit/sandboxed/test_imports.py) so `app/` does not import
+`sandboxed/impl/` directly). It can run in a [bubblewrap](https://github.com/containers/bubblewrap)
+(`bwrap`) sandbox inside the worker container, so that a bug in git, GitPython or our own parsing
+can't reach the config, the uploads or the database.
 
 `ENABLE_SANDBOX` in `config.cfg` turns it on. Without it, the same commands run directly in the worker.
 
@@ -30,8 +34,13 @@ so that a bug in git, GitPython or our own parsing can't reach the config, the u
     files under the package's folder, with no `..`, backslashes or control characters in their names. It
     reads every file, which checks the CRCs and the real total size.
 
-Still in the worker for now: `get_meta`, the screenshot import, tag messages and commit lists, and zip
-uploads.
+- Reading tags and commit messages from a fetched repo (`for-each-ref`, `rev-parse`, `cat-file` and
+  `log`) runs without network, with the repo read-only. The worker checks the hashes and the tag name.
+- After a clone, the worker checks that the checkout only holds regular files and folders, so that a
+  link planted by a sandboxed command can't lead it to read outside.
+
+Still in the worker for now: `get_meta` and the screenshot import, which read a checked checkout, and
+zip uploads.
 
 ## What a sandboxed command sees
 
@@ -73,6 +82,10 @@ Defaults per command, from `Limits` in `sandboxed/sandbox.py`:
 
 The container's own limits (`mem_limit`, `pids_limit`, `cpus`) apply on top. The `/tmp` tmpfs counts
 towards `mem_limit`.
+
+`time_limit()` caps the running time of every command run within it. The Git tasks in
+`app/tasks/importtasks.py` use it to stop sandboxed commands 30 s before their Celery soft time limit, so a slow
+step fails with its own error rather than being cut off.
 
 ## Docker settings
 

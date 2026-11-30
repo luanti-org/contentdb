@@ -1,16 +1,13 @@
 # ContentDB
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2018-2025 rubenwardy <rw@rubenwardy>
+# Copyright (C) 2026 Zenon Seth <Zenon.Seth@gmail.com>
 
+from dataclasses import dataclass
 from enum import Enum
+from typing import Any, Dict, List, Optional
 
-
-class LuantiCheckError(Exception):
-	def __init__(self, value):
-		self.value = value
-
-	def __str__(self):
-		return repr("Error validating package: " + self.value)
+from .errors import LuantiCheckError
 
 
 class ContentType(Enum):
@@ -41,18 +38,24 @@ class ContentType(Enum):
 			raise LuantiCheckError("Expected a " + self.value + ", found a " + other.value)
 
 
-from .tree import PackageTreeNode, get_base_dir
-
-
-def build_tree(path, expected_type=None, author=None, repo=None, name=None, strict: bool = True,
-		include_children: bool = True):
-	path = get_base_dir(path)
-
-	root = PackageTreeNode(path, "/", author=author, repo=repo, name=name, strict=strict,
-			include_children=include_children)
-	assert root
-
-	if expected_type:
-		expected_type.validate_same(root.type)
-
-	return root
+# What post_release_check_update needs from a release's files.
+@dataclass
+class ReleaseInfo:
+	type: str
+	name: Optional[str]
+	mod_names: List[str]
+	depends: List[str]
+	optional_depends: List[str]
+	legacy_error: Optional[str]
+	has_license: bool
+	min_version: Optional[str]
+	max_version: Optional[str]
+	supported_games: List[str]
+	unsupported_games: List[str]
+	languages: List[str]
+	# [language, title, short description]
+	translations: List[List[Optional[str]]]
+	translations_error: Optional[str]
+	cdb_json: Optional[Dict[str, Any]]  # {"value": ...} or {"error": message}, or None if there isn't one
+	uses_insecure_env: bool
+	uses_http_api: bool

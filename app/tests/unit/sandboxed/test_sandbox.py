@@ -4,6 +4,7 @@
 
 import os
 import secrets
+import signal
 import time
 
 import pytest
@@ -104,6 +105,44 @@ def test_timeout_kills_everything(isolate: bool):
 	assert processes_with(marker) == []
 
 
+class Interrupted(Exception):
+	pass
+
+
+@pytest.mark.parametrize("isolate", [True, False])
+def test_interrupt_kills_everything(isolate: bool):
+	marker = "sandbox-test-" + secrets.token_hex(4)
+	sleeper = f"python3 -I -c 'import time; time.sleep(60)' {marker}"
+
+	def interrupt(signum, frame):
+		raise Interrupted()
+
+	old_handler = signal.signal(signal.SIGALRM, interrupt)
+	try:
+		signal.setitimer(signal.ITIMER_REAL, 1)
+		with pytest.raises(Interrupted):
+			run(["/bin/sh", "-c", f"{sleeper} & {sleeper}"], isolate=isolate)
+	finally:
+		signal.setitimer(signal.ITIMER_REAL, 0)
+		signal.signal(signal.SIGALRM, old_handler)
+
+	deadline = time.monotonic() + 5
+	while processes_with(marker) and time.monotonic() < deadline:
+		time.sleep(0.1)
+	assert processes_with(marker) == []
+
+
+def test_time_limit_caps_commands():
+	start = time.monotonic()
+	with sandbox.time_limit(1):
+		assert run(["sleep", "60"], Sandbox(limits=Limits(seconds=60))).timed_out
+		# A longer inner limit doesn't extend it, and once it has passed commands are stopped at once
+		with sandbox.time_limit(60):
+			assert run(["sleep", "60"]).timed_out
+	assert time.monotonic() - start < 10
+	assert run(["sleep", "2"]).returncode == 0
+
+
 def test_output_is_capped():
 	result = run(["python3", "-I", "-c", "print('x' * 100000)"], Sandbox(limits=Limits(output_bytes=1000)))
 	assert result.returncode == 0
@@ -124,11 +163,13 @@ def test_file_size_limit(tmp_path):
 	assert os.path.getsize(tmp_path / "f") <= 1 << 20
 
 
-def test_not_isolated():
+def test_not_isolated_keeps_worker_environment(monkeypatch):
+	monkeypatch.setenv("https_proxy", "http://proxy.example:3128")
+	monkeypatch.setenv("FOO", "from worker")
 	result = run(["/usr/bin/env"], Sandbox(env={"FOO": "bar"}), isolate=False)
 	assert result.returncode == 0, result.stderr
 	env = dict(line.split("=", 1) for line in result.stdout.decode().splitlines())
-	assert env == {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/tmp", "LANG": "C.UTF-8", "FOO": "bar"}
+	assert env == {**os.environ, "FOO": "bar"}
 
 
 def test_stderr_over_limit_keeps_stdout():
@@ -181,3 +222,13 @@ def test_run_python_cleans_strings(monkeypatch):
 	with pytest.raises(TaskError) as e:
 		sandbox.run_python("release-info", {})
 	assert e.value.value == "bad \ufffd name"
+
+
+def test_run_python_output_over_limit_is_task_error(monkeypatch):
+	monkeypatch.setattr(sandbox, "run", lambda *args, **kwargs: Result(0, b'{"result": "x', b"", False, True))
+	with pytest.raises(TaskError, match="too much metadata"):
+		sandbox.run_python("release-info", {})
+
+	monkeypatch.setattr(sandbox, "run", lambda *args, **kwargs: Result(1, b'{"result": "x', b"crash", False, True))
+	with pytest.raises(SandboxError, match="exit code 1: crash"):
+		sandbox.run_python("release-info", {})

@@ -19,3 +19,11 @@ class MaliciousContentError(Exception):
 	def __init__(self, reason: str):
 		super().__init__(reason)
 		self.reason = reason
+
+
+class LuantiCheckError(Exception):
+	def __init__(self, value):
+		self.value = value
+
+	def __str__(self):
+		return repr("Error validating package: " + self.value)

@@ -56,8 +56,11 @@ def test_remote_queries(sandbox_calls):
 	assert git_utils.get_latest_tag(test_repo, ALLOWED_HOSTS) == \
 			(latest_tag_name, latest_tag_commit, latest_tag_message)
 	assert git_utils.get_commit_list(test_repo, ALLOWED_HOSTS, test_branch_head, test_branch_head) == []
-	assert [(command[1], isolate, network) for command, isolate, network in sandbox_calls] == \
-			[("ls-remote", True, True), ("fetch", True, True), ("fetch", True, True)]
+	assert [(command[1], isolate, network) for command, isolate, network in sandbox_calls] == [
+		("ls-remote", True, True),
+		("fetch", True, True), ("for-each-ref", True, False), ("rev-parse", True, False), ("cat-file", True, False),
+		("fetch", True, True), ("log", True, False),
+	]
 
 
 @pytest.fixture
@@ -91,6 +94,27 @@ def test_clone_ignores_planted_worktree(tmp_path, local_clone, monkeypatch, ref)
 	with git_utils.clone_repo((tmp_path / "top").as_uri(), ALLOWED_HOSTS, ref) as repo:
 		assert planted != []
 		assert repo.working_tree_dir == planted[0]
+
+
+@pytest.mark.parametrize("plant", [
+	lambda path: os.symlink("/run/config/config.cfg", path),
+	lambda path: os.symlink("/etc", path),
+	os.mkfifo,
+], ids=["file-link", "dir-link", "fifo"])
+def test_clone_rejects_planted_links(tmp_path, local_clone, monkeypatch, plant):
+	make_repo(tmp_path / "top")
+	real_run = sandbox.run
+
+	def plant_after_checkout(command, box=None, stdin=b"", isolate=True):
+		result = real_run(command, box, stdin, isolate)
+		if command[:2] == ["git", "checkout"]:
+			os.makedirs(os.path.join(box.cwd, "mods"))
+			plant(os.path.join(box.cwd, "mods", "README.md"))
+		return result
+
+	monkeypatch.setattr(sandbox, "run", plant_after_checkout)
+	with pytest.raises(MaliciousContentError, match="mods/README.md"):
+		local_clone()
 
 
 def evil_name(top):

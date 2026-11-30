@@ -10,9 +10,9 @@ from typing import Any, Callable, Dict
 
 from git import GitCommandError
 
-from . import git, release
-from .errors import MaliciousContentError, TaskError
-from .luanticheck import LuantiCheckError
+from .errors import LuantiCheckError, MaliciousContentError, TaskError
+from .git_common import git_error_message
+from .impl import git, release
 
 ENTRIES: Dict[str, Callable[[Dict[str, Any]], Any]] = {
 	"submodule-paths": lambda args: git.read_submodule_paths(args["repo_dir"], args["allowed_hosts"]),
@@ -33,7 +33,7 @@ def main():
 	except LuantiCheckError as e:
 		output = {"check_error": str(e.value)}
 	except GitCommandError as e:
-		output = {"task_error": git.git_error_message(e)}
+		output = {"task_error": git_error_message(e)}
 	json.dump(output, sys.stdout)
 
 

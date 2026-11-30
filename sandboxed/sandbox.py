@@ -4,6 +4,7 @@
 
 """Runs commands on untrusted content in a bubblewrap sandbox. See docs/sandbox.md."""
 
+import contextlib
 import json
 import os
 import re
@@ -13,11 +14,12 @@ import signal
 import subprocess
 import sys
 import threading
+import time
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import IO, Any, Mapping, Optional, Sequence
 
-from .errors import MaliciousContentError, TaskError
-from .luanticheck import LuantiCheckError
+from .errors import LuantiCheckError, MaliciousContentError, TaskError
 
 SYSTEM_DIRS = ["/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc/ssl"]
 NETWORK_FILES = ["/etc/resolv.conf", "/etc/hosts"]
@@ -38,6 +40,20 @@ class SandboxError(Exception):
 
 
 ERRORS = {"task_error": TaskError, "malicious": MaliciousContentError, "check_error": LuantiCheckError}
+
+_deadline: ContextVar[Optional[float]] = ContextVar("sandbox_deadline", default=None)
+
+
+@contextlib.contextmanager
+def time_limit(seconds: float):
+	"""Commands run within are killed once `seconds` have passed, even if their own limit is longer."""
+	deadline = time.monotonic() + seconds
+	outer = _deadline.get()
+	token = _deadline.set(deadline if outer is None else min(outer, deadline))
+	try:
+		yield
+	finally:
+		_deadline.reset(token)
 
 
 @dataclass
@@ -189,12 +205,17 @@ def _command_started(status: bytes) -> bool:
 
 def run(command: Sequence[str], box: Optional[Sandbox] = None, stdin: bytes = b"", isolate: bool = True) -> Result:
 	"""
-	With `isolate` False, runs with the same environment and limits but no isolation, for dev and tests.
+	With `isolate` False, runs with the same limits but no isolation, for when the sandbox is disabled. It then keeps
+	the worker's environment, such as proxy settings, under the box's.
 
 	:raises SandboxError: if bwrap couldn't start the command
 	"""
 	box = box or Sandbox()
 	limits = box.limits
+	timeout = limits.seconds
+	deadline = _deadline.get()
+	if deadline is not None:
+		timeout = max(0.0, min(timeout, deadline - time.monotonic()))
 	status_r, status_w = os.pipe()
 	try:
 		if isolate:
@@ -203,7 +224,7 @@ def run(command: Sequence[str], box: Optional[Sandbox] = None, stdin: bytes = b"
 			cwd = None
 		else:
 			args = list(command)
-			env = sandbox_env(box)
+			env = {**os.environ, **box.env}
 			cwd = box.cwd
 
 		try:
@@ -214,30 +235,36 @@ def run(command: Sequence[str], box: Optional[Sandbox] = None, stdin: bytes = b"
 			os.close(status_w)
 		assert proc.stdin and proc.stdout and proc.stderr
 
-		outputs: list[list[bytes]] = [[], []]
-		truncated = [[False], [False]]
-		threads = [threading.Thread(target=read_capped, args=(stream, limits.output_bytes, out, flag), daemon=True)
-				for stream, out, flag in zip((proc.stdout, proc.stderr), outputs, truncated, strict=True)]
-		threads.append(threading.Thread(target=write_input, args=(proc.stdin, stdin), daemon=True))
-		for thread in threads:
-			thread.start()
-
-		timed_out = False
 		try:
-			proc.wait(timeout=limits.seconds)
-		except subprocess.TimeoutExpired:
-			timed_out = True
-			# Inside the sandbox, killing bwrap is enough: --die-with-parent then ends its pid namespace
-			_kill_group(proc.pid)
-			proc.wait()
+			outputs: list[list[bytes]] = [[], []]
+			truncated = [[False], [False]]
+			threads = [threading.Thread(target=read_capped, args=(stream, limits.output_bytes, out, flag), daemon=True)
+					for stream, out, flag in zip((proc.stdout, proc.stderr), outputs, truncated, strict=True)]
+			threads.append(threading.Thread(target=write_input, args=(proc.stdin, stdin), daemon=True))
+			for thread in threads:
+				thread.start()
 
-		for thread in threads:
-			thread.join(timeout=5)
-		if any(thread.is_alive() for thread in threads):
-			# Children that outlived it hold its pipes open, and are still in its process group
-			_kill_group(proc.pid)
+			timed_out = False
+			try:
+				proc.wait(timeout=timeout)
+			except subprocess.TimeoutExpired:
+				timed_out = True
+				# Inside the sandbox, killing bwrap is enough: --die-with-parent then ends its pid namespace
+				_kill_group(proc.pid)
+				proc.wait()
+
 			for thread in threads:
 				thread.join(timeout=5)
+			if any(thread.is_alive() for thread in threads):
+				# Children that outlived it hold its pipes open, and are still in its process group
+				_kill_group(proc.pid)
+				for thread in threads:
+					thread.join(timeout=5)
+		except BaseException:
+			# Such as a Celery soft time limit, which leaves the worker running
+			_kill_group(proc.pid)
+			proc.wait()
+			raise
 
 		status = _read_available(status_r)
 	finally:
@@ -276,9 +303,12 @@ def run_python(entry: str, args: Mapping[str, Any], box: Optional[Sandbox] = Non
 	result = run([sys.executable, "-B", "-s", "-m", "sandboxed", entry], box, stdin=json.dumps(args).encode())
 	if result.timed_out:
 		raise TaskError("Timed out reading the package")
+	if result.returncode == 0 and result.truncated:
+		raise TaskError(f"The package has too much metadata to read, such as a large .cdb.json. The limit is "
+				f"{box.limits.output_bytes // 1024} KB")
 
 	try:
-		if result.returncode != 0 or result.truncated:
+		if result.returncode != 0:
 			raise ValueError()
 		output = _clean_strings(json.loads(result.stdout))
 		if not isinstance(output, dict) or len(output) != 1:
