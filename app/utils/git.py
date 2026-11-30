@@ -13,7 +13,7 @@ def _allowed_hosts() -> List[str]:
 
 
 def sandbox_enabled() -> bool:
-	return app.config.get("ENABLE_SANDBOX", False)
+	return app.config["ENABLE_SANDBOX"]
 
 
 def clone_repo(url_str, ref=None, recursive=False):

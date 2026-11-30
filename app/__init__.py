@@ -98,6 +98,9 @@ if app.config.get("GIT_ACCESS", "none") not in ["none", "trusted", "trusted_or_a
 if not app.config["ADMIN_CONTACT_URL"]:
 	raise Exception("Missing config property: ADMIN_CONTACT_URL")
 
+if not isinstance(app.config.get("ENABLE_SANDBOX"), bool):
+	raise Exception("Missing or invalid config property: ENABLE_SANDBOX must be True or False, see docs/sandbox.md")
+
 # Gets the client's IP from X-Forwarded-For, trusting only the values added by our own proxies.
 # Without this, request.remote_addr is the proxy's IP. Reading the header directly would trust values sent by the client.
 _proxy_count = app.config.get("TRUSTED_PROXY_COUNT", 1)
