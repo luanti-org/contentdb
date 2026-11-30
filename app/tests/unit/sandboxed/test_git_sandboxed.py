@@ -1,6 +1,6 @@
 # ContentDB
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Copyright (C) 2026 rubenwardy <rw@rubenwardy>
+# Copyright (C) 2026 Zenon Seth <Zenon.Seth@gmail.com>
 
 import os
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # ContentDB
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Copyright (C) 2026 rubenwardy <rw@rubenwardy>
+# Copyright (C) 2026 Zenon Seth <Zenon.Seth@gmail.com>
 
 """
 Makes sandbox-seccomp.json: Docker's default seccomp profile, plus what bubblewrap needs to set up its

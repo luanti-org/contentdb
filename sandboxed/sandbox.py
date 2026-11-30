@@ -1,6 +1,6 @@
 # ContentDB
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Copyright (C) 2026 rubenwardy <rw@rubenwardy>
+# Copyright (C) 2026 Zenon Seth <Zenon.Seth@gmail.com>
 
 """Runs commands on untrusted content in a bubblewrap sandbox. See docs/sandbox.md."""
 
@@ -152,14 +152,10 @@ def read_capped(stream: IO[bytes], cap: int, out: list[bytes], truncated: list[b
 
 def write_input(stream: IO[bytes], data: bytes):
 	try:
-		stream.write(data)
+		with stream:
+			stream.write(data)
 	except BrokenPipeError:
 		pass
-	finally:
-		try:
-			stream.close()
-		except BrokenPipeError:
-			pass
 
 
 def _kill_group(pid: int):
