@@ -22,6 +22,7 @@ import pytest
 
 from app.tasks import TaskError, MaliciousContentError
 from sandboxed import git as git_utils
+from sandboxed.impl import git as impl_git
 from app.utils.files import get_temp_dir
 from app.utils.git import clone_repo, create_archive, get_latest_commit, get_latest_tag, get_commit_list
 
@@ -281,7 +282,7 @@ MALICIOUS_PATHS = {"-evil", "--upload-pack=touch canary", "../evil", "a/../b", "
 def test_check_submodules_rejects_path(path):
 	expected = MaliciousContentError if path in MALICIOUS_PATHS else TaskError
 	with pytest.raises(expected, match="path is not allowed"):
-		git_utils._check_submodules({"x": {"path": path, "url": "https://github.com/a/b.git"}}, ALLOWED_HOSTS)
+		impl_git._check_submodules({"x": {"path": path, "url": "https://github.com/a/b.git"}}, ALLOWED_HOSTS)
 
 
 @pytest.mark.parametrize("url, expected, match", [
@@ -306,11 +307,11 @@ def test_check_submodules_rejects_path(path):
 ])
 def test_check_submodules_rejects_url(url, expected, match):
 	with pytest.raises(expected, match=re.escape(match)):
-		git_utils._check_submodules({"x": {"path": "x", "url": url}}, ALLOWED_HOSTS)
+		impl_git._check_submodules({"x": {"path": "x", "url": url}}, ALLOWED_HOSTS)
 
 
 def test_check_submodules_accepts_valid():
-	assert git_utils._check_submodules({
+	assert impl_git._check_submodules({
 		"a": {"path": "mods/a", "url": "https://github.com/a/a.git"},
 		"b.c": {"path": "b.c", "url": "https://codeberg.org/b/c", "branch": "main"},
 	}, ALLOWED_HOSTS) == ["mods/a", "b.c"]
@@ -324,7 +325,7 @@ def test_check_submodules_accepts_valid():
 ])
 def test_check_submodules_rejects_entries(modules, match):
 	with pytest.raises(TaskError, match=match):
-		git_utils._check_submodules(modules, ALLOWED_HOSTS)
+		impl_git._check_submodules(modules, ALLOWED_HOSTS)
 
 
 # The name decides where git puts .git/modules/<name>, so ".." in it escapes the git dir
@@ -349,12 +350,12 @@ def test_check_submodules_rejects_entries(modules, match):
 ])
 def test_check_submodules_rejects_name(name, expected):
 	with pytest.raises(expected, match="name is not allowed"):
-		git_utils._check_submodules({name: {"path": "x", "url": "https://github.com/a/b.git"}}, ALLOWED_HOSTS)
+		impl_git._check_submodules({name: {"path": "x", "url": "https://github.com/a/b.git"}}, ALLOWED_HOSTS)
 
 
 @pytest.mark.parametrize("name", ["valid", "valid/with/paths", "my mod", "a.b", "..foo", "foo..", "a-b_c"])
 def test_check_submodules_accepts_name(name):
-	assert git_utils._check_submodules({name: {"path": "x", "url": "https://github.com/a/b.git"}}, ALLOWED_HOSTS) == ["x"]
+	assert impl_git._check_submodules({name: {"path": "x", "url": "https://github.com/a/b.git"}}, ALLOWED_HOSTS) == ["x"]
 
 
 def make_repo(path: Path) -> git.Repo:
@@ -407,7 +408,7 @@ def nested_repo(tmp_path, monkeypatch):
 	add_gitlink(top, "orphan")
 
 	monkeypatch.setattr(git_utils, "generate_git_url", lambda url, allowed_hosts: url)
-	monkeypatch.setattr(git_utils, "_check_submodule_url", lambda path, url, allowed_hosts: None)
+	monkeypatch.setattr(impl_git, "_check_submodule_url", lambda path, url, allowed_hosts: None)
 	return (tmp_path / "top").as_uri()
 
 
@@ -498,7 +499,7 @@ def test_clone_rejects_nested_payload(tmp_path, allow_file_protocol, monkeypatch
 	top = make_repo(tmp_path / "top")
 	add_submodule(top, mid, "mid")
 	monkeypatch.setattr(git_utils, "generate_git_url", lambda url, allowed_hosts: url)
-	monkeypatch.setattr(git_utils, "_check_submodule_url", lambda path, url, allowed_hosts: None)
+	monkeypatch.setattr(impl_git, "_check_submodule_url", lambda path, url, allowed_hosts: None)
 
 	with pytest.raises(TaskError, match="path is not allowed"):
 		with clone_repo((tmp_path / "top").as_uri(), ref, recursive=True):
@@ -693,7 +694,7 @@ def test_stalled_server_times_out(stall_server, short_timeouts, temp_root, monke
 def test_stalled_submodule_times_out(local_repo, stall_server, short_timeouts, tmp_path, monkeypatch):
 	url, _, _ = local_repo
 	monkeypatch.setitem(git_utils.GIT_ENV, "GIT_ALLOW_PROTOCOL", "file:http")
-	monkeypatch.setattr(git_utils, "_check_submodule_url", lambda path, url, allowed_hosts: None)
+	monkeypatch.setattr(impl_git, "_check_submodule_url", lambda path, url, allowed_hosts: None)
 
 	repo = git.Repo(tmp_path / "origin")
 	(tmp_path / "origin" / ".gitmodules").write_text(f'[submodule "sub"]\n\tpath = sub\n\turl = {stall_server}\n')
@@ -791,7 +792,7 @@ def build_repo(tmp_path: Path, files: dict, sub_files: Optional[dict] = None, su
 @pytest.fixture
 def allow_local_urls(allow_file_protocol, monkeypatch):
 	monkeypatch.setattr(git_utils, "generate_git_url", lambda url, allowed_hosts: url)
-	monkeypatch.setattr(git_utils, "_check_submodule_url", lambda path, url, allowed_hosts: None)
+	monkeypatch.setattr(impl_git, "_check_submodule_url", lambda path, url, allowed_hosts: None)
 
 
 @pytest.fixture
@@ -1034,10 +1035,10 @@ def test_archive_clamps_far_future_commit_date(archive_repo, tmp_path, commit_ti
 
 
 def test_archive_file_limit(archive_repo, tmp_path, monkeypatch):
-	monkeypatch.setattr(git_utils, "MAX_ARCHIVE_FILES", 8)
+	monkeypatch.setattr(impl_git, "MAX_ARCHIVE_FILES", 8)
 	assert len(make_archive(archive_repo, tmp_path / "exact.zip")) == 8
 
-	monkeypatch.setattr(git_utils, "MAX_ARCHIVE_FILES", 7)
+	monkeypatch.setattr(impl_git, "MAX_ARCHIVE_FILES", 7)
 	dest = tmp_path / "out.zip"
 	with pytest.raises(TaskError, match="Too many files"):
 		make_archive(archive_repo, dest)

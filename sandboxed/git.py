@@ -2,230 +2,60 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2018-2025 rubenwardy <rw@rubenwardy>
 
-
 import contextlib
-from typing import Collection, Dict, List, Optional, Set, Tuple
-
-import git
-import gitdb
 import os
 import re
-import shutil
 import secrets
+import shutil
 import stat
 import tempfile
 import time
 import zlib
-from urllib.parse import urlsplit
-from zipfile import BadZipFile, ZipFile, ZipInfo, ZIP_DEFLATED
+from typing import Collection, List, Optional, Set, Tuple
+from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 
+import git
+import gitdb
 from git import GitCommandError
-from git.util import remove_password_if_present
 
 from . import sandbox
-from .errors import TaskError, MaliciousContentError
+from .errors import MaliciousContentError, TaskError
 from .files import get_temp_dir
+from .git_common import (
+	GIT_ENV,
+	GIT_FETCH_TIMEOUT,
+	GIT_TIMEOUT,
+	MAX_ARCHIVE_FILES,
+	ZIP_FILE_ATTRS,
+	check_submodule_path,
+	generate_git_url,
+	git_error_message,
+	run_git as _run_git,
+)
+from .impl import git as impl_git
 from .sandbox import Limits, Sandbox
-
-GIT_ENV = {
-	"GIT_TERMINAL_PROMPT": "0",
-	"GIT_CONFIG_NOSYSTEM": "1",
-	"GIT_CONFIG_GLOBAL": "/dev/null",
-	# Overrides any protocol.*.allow config, and is inherited by submodule clones
-	"GIT_ALLOW_PROTOCOL": "https",
-	"GIT_HTTP_LOW_SPEED_LIMIT": "1000",
-	"GIT_HTTP_LOW_SPEED_TIME": "30",
-	"GIT_ATTR_NOSYSTEM": "1",
-	"GIT_CONFIG_COUNT": "3",
-	"GIT_CONFIG_KEY_0": "core.symlinks",
-	"GIT_CONFIG_VALUE_0": "false",
-	# GIT_CONFIG_GLOBAL doesn't stop ~/.config/git/attributes being read
-	"GIT_CONFIG_KEY_1": "core.attributesFile",
-	"GIT_CONFIG_VALUE_1": "/dev/null",
-	# Redirects could otherwise lead the worker to internal hosts
-	"GIT_CONFIG_KEY_2": "http.followRedirects",
-	"GIT_CONFIG_VALUE_2": "false",
-}
 
 MAX_SUBMODULE_DEPTH = 5
 MAX_SUBMODULES = 200
-MAX_ARCHIVE_FILES = 50000
-
-# 1980-01-01, the earliest time a zip can store
-ZIP_MIN_TIME = 315532800
-# 2107-12-31 23:59:58, the latest
-ZIP_MAX_TIME = 4354819198
-
-# Regular files, 0644 and 0755
-ZIP_FILE_ATTRS = (0o100644 << 16, 0o100755 << 16)
-
-# Seconds before a git network operation is killed
-GIT_TIMEOUT = 15
-GIT_FETCH_TIMEOUT = 300
-
-# Limits for a git command. The container's memory limit applies on top, and mmap'd packs count to the address space.
-GIT_MEMORY = 4 << 30
-GIT_FILE_SIZE = 2 << 30
-GIT_OUTPUT = 64 << 20
 
 ARCHIVE_TIMEOUT = 300
 ARCHIVE_FILE_SIZE = 400 << 20
 
-
-# Runs git in a sandbox that can only write to work_dir and read read_dir, with network if asked for.
-# Not isolated when `isolate` is False, but git's helper processes are still killed on timeout.
-def _run_git(args: List[str], timeout: float, cwd: Optional[str] = None, input: Optional[str] = None, *,
-		isolate: bool = False, network: bool = False, work_dir: Optional[str] = None, read_dir: Optional[str] = None) -> str:
-	command = remove_password_if_present(["git"] + args)
-	box = Sandbox(network=network, rw_paths=[work_dir] if work_dir else [], ro_paths=[read_dir] if read_dir else [],
-			cwd=cwd,
-			env={**GIT_ENV, "LANGUAGE": "C", "LC_ALL": "C"},
-			limits=Limits(seconds=timeout, memory_bytes=GIT_MEMORY, file_bytes=GIT_FILE_SIZE, output_bytes=GIT_OUTPUT))
-	stdin = b"" if input is None else input.encode("utf-8", "surrogateescape")
-	result = sandbox.run(["git"] + args, box, stdin=stdin, isolate=isolate)
-
-	stderr = result.stderr.decode("utf-8", "replace")
-	if result.timed_out:
-		raise GitCommandError(command, "timeout", f"Timed out after {timeout:.0f} seconds")
-	if result.returncode != 0:
-		raise GitCommandError(command, result.returncode, stderr)
-	if result.truncated:
-		raise TaskError(f"Too much output from git {args[0]}")
-
-	return result.stdout.decode("utf-8", "surrogateescape")
-
-
-def git_error_message(e: GitCommandError) -> str:
-	return str(e.stderr).replace("stderr: ", "").strip()
-
-
-# Returns the https URL to fetch from, or throws `TaskError` if the host isn't allowed.
-def generate_git_url(urlstr: str, allowed_hosts: Collection[str]) -> str:
-	try:
-		url = urlsplit(urlstr.strip())
-	except ValueError:
-		raise TaskError(f"Git URL is not valid: {urlstr!r}") from None
-
-	if url.hostname is None or url.hostname not in {host.lower() for host in allowed_hosts}:
-		raise TaskError(f"Git host '{url.hostname or urlstr}' is not allowed. Please ask an editor to add it.")
-
-	return "https://" + url.hostname + url.path
-
-
-def _git_in(path: str) -> git.Git:
-	g = git.Git(path)
-	g.update_environment(**GIT_ENV)
-	return g
-
-
-def _read_gitmodules(repo_dir: str) -> Dict[str, Dict[str, str]]:
-	if not os.path.isfile(os.path.join(repo_dir, ".gitmodules")):
-		return {}
-
-	try:
-		output = _git_in(repo_dir).config("-f", ".gitmodules", "-z", "--get-regexp", r"^submodule\.")
-	except GitCommandError as e:
-		if e.status == 1:
-			return {}
-		raise
-
-	modules: Dict[str, Dict[str, str]] = {}
-	for entry in filter(None, output.split("\0")):
-		key, _, value = entry.partition("\n")
-		name, _, field = key[len("submodule."):].rpartition(".")
-		modules.setdefault(name, {})[field] = value
-	return modules
-
-
-def _check_submodule_path(path: str):
-	parts = path.split("/")
-	if path.startswith("-") or any(part == ".." or part.lower() == ".git" for part in parts):
-		raise MaliciousContentError(f"Submodule path is not allowed: {path!r}")
-
-	if re.fullmatch(r"[A-Za-z0-9._/-]+", path) is None or any(part in ("", ".") for part in parts):
-		raise TaskError(f"Submodule path is not allowed: {path!r}")
-
-
-# Git stores the submodule at .git/modules/<name>, so ".." would escape that dir
-def _check_submodule_name(name: str):
-	if re.search(r"[\x00-\x1f\x7f]", name) is not None or name.startswith("-") or \
-			any(part == ".." for part in re.split(r"[/\\]", name)):
-		raise MaliciousContentError(f"Submodule name is not allowed: {name!r}")
-
-	if "\\" in name or any(part == "" for part in name.split("/")):
-		raise TaskError(f"Submodule name is not allowed: {name!r}")
-
-
-def _check_submodule_url(path: str, url: str, allowed_hosts: Collection[str]):
-	# Option injection and git's transport helpers such as ext::
-	# file: URLs aren't included, as `git submodule add` with a local path makes one by accident
-	if url.startswith("-") or re.match(r"[A-Za-z][A-Za-z0-9+.-]*::", url) is not None:
-		raise MaliciousContentError(f"Submodule '{path}' has a URL that is not allowed: {url!r}")
-
-	if not url.startswith("https://"):
-		raise TaskError(f"Submodule '{path}' has a URL that doesn't use https://: {url!r}")
-
-	expected = generate_git_url(url, allowed_hosts)
-	if url != expected:
-		raise TaskError(f"Submodule '{path}' has a URL that is not allowed: {url!r}. Please use {expected!r} instead.")
-
-
-def _check_submodules(modules: Dict[str, Dict[str, str]], allowed_hosts: Collection[str]) -> List[str]:
-	paths = []
-	seen: Set[str] = set()
-	for name, fields in modules.items():
-		_check_submodule_name(name)
-		path = fields.get("path")
-		url = fields.get("url")
-		if path is None or url is None:
-			raise TaskError(f"Submodule {name!r} needs both a path and a url")
-
-		_check_submodule_path(path)
-		if path.lower() in seen:
-			raise TaskError(f"Submodule path is used twice: {path!r}")
-		seen.add(path.lower())
-
-		_check_submodule_url(path, url, allowed_hosts)
-		paths.append(path)
-
-	return paths
-
-
-def _ls_files(repo_dir: str) -> List[Tuple[str, str]]:
-	ret = []
-	for entry in filter(None, _git_in(repo_dir).ls_files("-z", "--stage").split("\0")):
-		info, _, path = entry.partition("\t")
-		ret.append((info.split(" ")[0], path))
-	return ret
-
-
-def _get_gitlinks(repo_dir: str) -> Set[str]:
-	return {path for mode, path in _ls_files(repo_dir) if mode == "160000"}
-
-
-# The paths of the submodules to fetch in repo_dir, after checking them. Runs in the sandbox, see __main__.py.
-def read_submodule_paths(repo_dir: str, allowed_hosts: Collection[str]) -> List[str]:
-	modules = _read_gitmodules(repo_dir)
-	if len(modules) == 0:
-		return []
-
-	gitlinks = _get_gitlinks(repo_dir)
-	return _check_submodules({name: fields for name, fields in modules.items()
-			if fields.get("path") in gitlinks}, allowed_hosts)
+HASH = re.compile(r"[0-9a-f]{40}")
 
 
 def _submodule_paths(repo_dir: str, work_dir: str, allowed_hosts: Collection[str], isolate: bool) -> List[str]:
 	if not isolate:
-		return read_submodule_paths(repo_dir, allowed_hosts)
+		return impl_git.read_submodule_paths(repo_dir, allowed_hosts)
 
 	paths = sandbox.run_python("submodule-paths", {"repo_dir": repo_dir, "allowed_hosts": list(allowed_hosts)},
 			Sandbox(ro_paths=[work_dir]))
 
-	# The sandbox may have been taken over, so check what it returns
+	# Re-validate sandbox output; accidental duplicates already raised TaskError inside the sandbox
 	if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
 		raise MaliciousContentError(f"Submodule paths are not a list of strings: {paths!r:.200}")
 	for path in paths:
-		_check_submodule_path(path)
+		check_submodule_path(path)
 	if len({path.lower() for path in paths}) != len(paths):
 		raise MaliciousContentError("Submodule paths are not unique")
 	return paths
@@ -259,6 +89,20 @@ def _update_submodules(repo_dir: str, work_dir: str, allowed_hosts: Collection[s
 	return count
 
 
+def _raise(err: OSError):
+	raise err
+
+
+# A compromised sandboxed git could plant links for the worker to follow. With core.symlinks off, git makes none.
+def _check_tree(root: str):
+	for dir_path, dir_names, file_names in os.walk(root, onerror=_raise):
+		for name in dir_names + file_names:
+			path = os.path.join(dir_path, name)
+			mode = os.lstat(path).st_mode
+			if not stat.S_ISREG(mode) and not stat.S_ISDIR(mode):
+				raise MaliciousContentError("Not a regular file or folder: " + os.path.relpath(path, root))
+
+
 # Clones a repo from an unvalidated URL.
 # Returns a tuple of path and repo on sucess.
 # Throws `TaskError` on failure.
@@ -289,6 +133,8 @@ def clone_repo(url_str, allowed_hosts: Collection[str], ref=None, recursive=Fals
 
 		if recursive:
 			_update_submodules(git_dir, git_dir, allowed_hosts, time.monotonic() + GIT_FETCH_TIMEOUT, isolate)
+
+		_check_tree(git_dir)
 
 		yield repo
 		return
@@ -322,6 +168,12 @@ def get_latest_commit(git_url, allowed_hosts: Collection[str], ref_name=None, *,
 	return remote_refs.get(ref_name)
 
 
+# Read-only git in the sandbox, as a compromised fetch could have planted config for git in the worker to act on
+def _query_git(args: List[str], git_dir: str, isolate: bool) -> str:
+	output = _run_git(args, GIT_TIMEOUT, cwd=git_dir, isolate=isolate, read_dir=git_dir)
+	return output.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+
+
 # @returns (tag_name, commit_hash, tag_message)
 def get_latest_tag(git_url, allowed_hosts: Collection[str], *, isolate: bool = True) \
 		-> Tuple[Optional[str], Optional[str], Optional[str]]:
@@ -333,25 +185,27 @@ def get_latest_tag(git_url, allowed_hosts: Collection[str], *, isolate: bool = T
 		repo.create_remote("origin", url=git_url)
 		_run_git(["fetch", "origin"], GIT_FETCH_TIMEOUT, cwd=git_dir, isolate=isolate, network=True, work_dir=git_dir)
 
-		refs = repo.git.for_each_ref(sort="creatordate", format="%(objectname)\t%(refname)").split("\n")
-		refs = [ref for ref in refs if "refs/tags/" in ref]
+		refs = _query_git(["for-each-ref", "--sort=creatordate", "--format=%(objectname)\t%(objecttype)\t%(refname)",
+				"refs/tags"], git_dir, isolate).split("\n")
+		refs = [ref for ref in refs if ref != ""]
 		if len(refs) == 0:
 			return None, None, None
 
-		last_ref = refs[-1]
-		hash_ref_list = last_ref.split('\t')
+		fields = refs[-1].split("\t", 2)
+		if len(fields) != 3 or not HASH.fullmatch(fields[0]) or not fields[2].startswith("refs/tags/"):
+			raise TaskError(f"Unexpected tag from git: {refs[-1]!r:.200}")
+		object_hash, object_type, ref_name = fields
+		tag = ref_name.removeprefix("refs/tags/")
 
-		tag = hash_ref_list[1].replace("refs/tags/", "")
 		# "^{}" means dereference the tag until an actual commit is found
-		commit_hash = repo.git.rev_parse(tag + "^{}")
+		commit_hash = _query_git(["rev-parse", "--verify", ref_name + "^{}"], git_dir, isolate).strip()
+		if not HASH.fullmatch(commit_hash):
+			raise TaskError(f"Unexpected commit hash: {commit_hash!r:.100}")
 
-		# Get summary message of annotated tag from GitPython
-		annotated_tag = repo.tag(tag).tag
 		message: Optional[str] = None
-		if annotated_tag:
-			message = str(annotated_tag.message).replace("\r\n", "\n")
-			if message == "":
-				message = None
+		if object_type == "tag":
+			raw_tag = _query_git(["cat-file", "tag", object_hash], git_dir, isolate)
+			message = "\n".join(raw_tag.partition("\n\n")[2].splitlines()) or None
 
 		return tag, commit_hash, message
 
@@ -366,10 +220,9 @@ def get_commit_list(git_url: str, allowed_hosts: Collection[str], start: str, en
 		repo.create_remote("origin", url=git_url)
 		_run_git(["fetch", "origin"], GIT_FETCH_TIMEOUT, cwd=git_dir, isolate=isolate, network=True, work_dir=git_dir)
 
-		commits = repo.iter_commits(f"{start}..{end}")
-		ret = [str(commit.summary) for commit in commits]
-		ret.reverse()
-		return ret
+		output = _query_git(["log", "-z", "--reverse", "--format=%B", "--end-of-options", f"{start}..{end}", "--"],
+				git_dir, isolate)
+		return [message.split("\n", 1)[0] for message in output.split("\0")[:-1]]
 
 
 def get_release_notes(git_url: str, allowed_hosts: Collection[str], start: str, end: str, *,
@@ -383,127 +236,12 @@ def get_release_notes(git_url: str, allowed_hosts: Collection[str], start: str, 
 	return text.replace("\r\n", "\n")
 
 
-# Dirs are queried with a trailing slash, as that is how `dir/` patterns match, like in git archive
-def _get_export_ignored(repo_dir: str, entries: List[Tuple[str, str]]) -> Set[str]:
-	def queries_for(mode: str, path: str) -> List[str]:
-		parts = path.split("/")
-		ret = [path] + ["/".join(parts[:i]) + "/" for i in range(1, len(parts))]
-		if mode == "160000":
-			ret.append(path + "/")
-		return ret
-
-	queries = {query for mode, path in entries for query in queries_for(mode, path)}
-	if len(queries) == 0:
-		return set()
-
-	output = _run_git(["check-attr", "-z", "--stdin", "export-ignore"], GIT_TIMEOUT, cwd=repo_dir,
-			input="\0".join(queries) + "\0").split("\0")
-	ignored = {output[i] for i in range(0, len(output) - 2, 3) if output[i + 2] == "set"}
-
-	return {path for mode, path in entries if any(query in ignored for query in queries_for(mode, path))}
-
-
-# Returns (full path, path in archive, git mode) for each file in the repo and its checked out submodules
-def _list_archive_files(root: str, repo_dir: str, base: str) -> List[Tuple[str, str, str]]:
-	entries = _ls_files(repo_dir)
-	for _, path in entries:
-		try:
-			path.encode("utf-8")
-		except UnicodeEncodeError:
-			raise TaskError(f"File name is not valid UTF-8: {base + path!r}") from None
-	ignored = _get_export_ignored(repo_dir, entries)
-
-	ret = []
-	for mode, path in entries:
-		if path in ignored:
-			continue
-
-		name = base + path
-		full_path = os.path.join(repo_dir, path)
-		if re.search(r"[\x00-\x1f\x7f\\]", path):
-			raise TaskError(f"File name contains a backslash or control character: {name!r}")
-		if os.path.commonpath([root, os.path.realpath(full_path)]) != root:
-			raise MaliciousContentError(f"File is outside the repository: {name!r}")
-
-		if mode == "160000":
-			if os.path.exists(os.path.join(full_path, ".git")):
-				ret.extend(_list_archive_files(root, full_path, name + "/"))
-		elif mode == "120000":
-			raise TaskError(f"Symlinks are not supported: {name!r}")
-		elif mode in ("100644", "100755"):
-			ret.append((full_path, name, mode))
-		else:
-			raise TaskError(f"Unsupported file type {mode}: {name!r}")
-
-	return ret
-
-
-def _check_case_collisions(names: List[str]):
-	seen: Dict[str, str] = {}
-	dirs: Dict[str, str] = {}
-	for name in names:
-		parts = name.split("/")
-		for i in range(1, len(parts)):
-			dirs.setdefault("/".join(parts[:i]).lower(), "/".join(parts[:i]))
-
-	for name in names:
-		other = seen.get(name.lower()) or dirs.get(name.lower())
-		if other is not None:
-			raise TaskError(f"File names only differ by case: {other!r} and {name!r}")
-		seen[name.lower()] = name
-
-
 def get_head_commit(repo_dir: str, *, isolate: bool = True) -> str:
 	commit = _run_git(["rev-parse", "--verify", "HEAD^{commit}"], GIT_TIMEOUT, cwd=repo_dir, isolate=isolate,
 			read_dir=repo_dir).strip()
-	if not re.fullmatch(r"[0-9a-f]{40}", commit):
+	if not HASH.fullmatch(commit):
 		raise TaskError(f"Unexpected commit hash: {commit!r:.100}")
 	return commit
-
-
-# Zips the repo and its checked out submodules, like git archive.
-# Throws `TaskError` on failure, without leaving a file at dest_path.
-def create_archive(repo_dir: str, prefix: str, dest_path: str, max_size: int):
-	root = os.path.realpath(repo_dir)
-	files = _list_archive_files(root, root, "")
-	if len(files) > MAX_ARCHIVE_FILES:
-		raise TaskError(f"Too many files, the limit is {MAX_ARCHIVE_FILES}")
-	_check_case_collisions([name for _, name, _ in files])
-
-	# Commit time rather than checkout time, so the same commit gives the same zip
-	commit_time = int(_git_in(root).show("-s", "--format=%ct", "HEAD"))
-	date_time = time.gmtime(min(max(commit_time, ZIP_MIN_TIME), ZIP_MAX_TIME))[:6]
-
-	total_size = 0
-	zf = ZipFile(dest_path, "x", ZIP_DEFLATED)
-	try:
-		with zf:
-			for full_path, name, mode in files:
-				try:
-					# O_NONBLOCK so a FIFO can't block the open before the fstat check
-					fd = os.open(full_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-				except OSError as e:
-					raise TaskError(f"Unable to read {name!r}: {e.strerror}") from None
-
-				with os.fdopen(fd, "rb") as f:
-					st = os.fstat(f.fileno())
-					if not stat.S_ISREG(st.st_mode):
-						raise TaskError(f"Not a regular file: {name!r}")
-
-					info = ZipInfo(prefix + "/" + name, date_time)
-					info.compress_type = ZIP_DEFLATED
-					info.external_attr = ZIP_FILE_ATTRS[1] if mode == "100755" else ZIP_FILE_ATTRS[0]
-
-					with zf.open(info, "w") as out:
-						while chunk := f.read(1024 * 1024):
-							total_size += len(chunk)
-							if total_size > max_size:
-								raise TaskError(f"The files from Git are too large - needs to be less than {max_size // (1024 * 1024)}MB")
-							out.write(chunk)
-	except BaseException:
-		with contextlib.suppress(FileNotFoundError):
-			os.remove(dest_path)
-		raise
 
 
 # The sandbox may have been taken over, so check the zip it made before it is used
@@ -551,7 +289,7 @@ def _check_archive(dest_path: str, prefix: str, max_size: int):
 # Like create_archive, in a sandbox that can only read the repo and write next to dest_path if `isolate`
 def archive_repo(repo_dir: str, prefix: str, dest_path: str, max_size: int, *, isolate: bool = True):
 	if not isolate:
-		create_archive(repo_dir, prefix, dest_path, max_size)
+		impl_git.create_archive(repo_dir, prefix, dest_path, max_size)
 		return
 
 	try:

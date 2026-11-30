@@ -28,9 +28,11 @@ from app.utils.models import post_bot_message, add_system_notification, add_syst
 	get_games_from_list, add_audit_log
 from app.utils.git import clone_repo, create_archive, get_latest_tag, get_latest_commit, get_release_notes, \
 	get_head_commit, sandbox_enabled
-from sandboxed.luanticheck import build_tree, LuantiCheckError, ContentType
+from sandboxed.errors import LuantiCheckError
+from sandboxed.impl.luanticheck import build_tree
 from sandboxed.release import ReleaseInfo, get_release_info
-from sandboxed.sandbox import SandboxError
+from sandboxed.sandbox import SandboxError, time_limit as sandbox_time_limit
+from sandboxed.types import ContentType
 from .webhooktasks import post_discord_webhook
 from app import app
 from app.domain.DomainError import DomainError
@@ -38,22 +40,25 @@ from app.domain.packages import do_edit_package, ALIASES
 from app.domain.git_access import can_user_use_git, can_package_use_git, get_git_access, GitAccess
 from app.domain.game_support import game_support_update, game_support_set, game_support_update_all, game_support_remove
 from app.utils.image import get_image_size
-from sandboxed.zip import check_zip_file, safe_extract_zip
+from sandboxed.impl.zip import check_zip_file, safe_extract_zip
 from app.domain.moderation import report_malicious_content, REJECTED_MESSAGE
 from app.uploads import copy_to_uploads
 
 
 # Soft limits raise inside the task so temp dirs are cleaned up, the hard limit is a backstop.
-# They need to allow for the fetch timeouts in sandboxed.git.
+# Sandboxed commands are stopped SANDBOX_MARGIN before the soft limit, so that a slow step fails with its own error.
 GIT_TASK_SOFT_LIMIT = 400
 GIT_TASK_HARD_LIMIT = GIT_TASK_SOFT_LIMIT + 30
 GIT_RELEASE_SOFT_LIMIT = 900
 GIT_RELEASE_HARD_LIMIT = GIT_RELEASE_SOFT_LIMIT + 30
+SANDBOX_MARGIN = 30
 
 TIMED_OUT_MESSAGE = "Timed out whilst processing the Git repository"
+SANDBOX_FAILED_MESSAGE = "Unable to read the package, please ask an admin"
 
 
 @celery.task(soft_time_limit=GIT_TASK_SOFT_LIMIT, time_limit=GIT_TASK_HARD_LIMIT)
+@sandbox_time_limit(GIT_TASK_SOFT_LIMIT - SANDBOX_MARGIN)
 def get_meta(urlstr, author, user_id: int):
 	if not can_user_use_git(User.query.get(user_id)):
 		raise TaskError("Importing from Git is temporarily disabled")
@@ -62,6 +67,9 @@ def get_meta(urlstr, author, user_id: int):
 		return get_meta_impl(urlstr, author)
 	except SoftTimeLimitExceeded:
 		raise TaskError(TIMED_OUT_MESSAGE) from None
+	except SandboxError as err:
+		app.logger.error("Sandbox failed whilst importing package metadata", exc_info=True)
+		raise TaskError(SANDBOX_FAILED_MESSAGE) from err
 
 
 def get_meta_impl(urlstr, author):
@@ -468,6 +476,7 @@ def import_languages(self, id, path):
 
 
 @celery.task(bind=True, soft_time_limit=GIT_RELEASE_SOFT_LIMIT, time_limit=GIT_RELEASE_HARD_LIMIT)
+@sandbox_time_limit(GIT_RELEASE_SOFT_LIMIT - SANDBOX_MARGIN)
 def make_vcs_release(self, id, branch, causer_id: int | None = None):
 	release = PackageRelease.query.get(id)
 	if release is None:
@@ -512,7 +521,7 @@ def make_vcs_release(self, id, branch, causer_id: int | None = None):
 		raise handle_malicious_release(self, release, causer_id, f"Git: {err.reason}") from err
 	except SandboxError as err:
 		app.logger.error("Sandbox failed whilst making a release", exc_info=True)
-		raise fail_release(self.request.id, release, "Unable to read the package, please ask an admin") from err
+		raise fail_release(self.request.id, release, SANDBOX_FAILED_MESSAGE) from err
 	except (LuantiCheckError, TaskError, DomainError, SoftTimeLimitExceeded) as err:
 		if isinstance(err, SoftTimeLimitExceeded):
 			error_message = TIMED_OUT_MESSAGE
@@ -523,6 +532,7 @@ def make_vcs_release(self, id, branch, causer_id: int | None = None):
 
 
 @celery.task(soft_time_limit=GIT_TASK_SOFT_LIMIT, time_limit=GIT_TASK_HARD_LIMIT)
+@sandbox_time_limit(GIT_TASK_SOFT_LIMIT - SANDBOX_MARGIN)
 def import_repo_screenshot(id):
 	package = Package.query.get(id)
 	if package is None or package.state == PackageState.DELETED:
@@ -556,6 +566,8 @@ def import_repo_screenshot(id):
 		# ignore download errors
 		print(e)
 		pass
+	except SandboxError:
+		app.logger.error("Sandbox failed whilst importing a screenshot", exc_info=True)
 
 	print("screenshot.png does not exist")
 	return None
@@ -638,6 +650,7 @@ def check_update_config_impl(package) -> tuple[PackageRelease, str] | None:
 
 
 @celery.task(bind=True, rate_limit="60/m", soft_time_limit=GIT_TASK_SOFT_LIMIT, time_limit=GIT_TASK_HARD_LIMIT)
+@sandbox_time_limit(GIT_TASK_SOFT_LIMIT - SANDBOX_MARGIN)
 def check_update_config(self, package_id, causer_id: int | None = None):
 	"""
 	:param causer_id: the user who triggered the check, if any. Passed to make_vcs_release for malicious content alerts
@@ -671,6 +684,9 @@ def check_update_config(self, package_id, causer_id: int | None = None):
 		err = e.value
 	except SoftTimeLimitExceeded:
 		err = TIMED_OUT_MESSAGE
+	except SandboxError:
+		app.logger.error("Sandbox failed whilst checking for updates", exc_info=True)
+		err = SANDBOX_FAILED_MESSAGE
 
 	if err:
 		err = err.replace("stderr: ", "") \

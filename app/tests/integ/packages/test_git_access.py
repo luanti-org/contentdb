@@ -18,8 +18,10 @@ from kombu import uuid
 
 from app.models import db, User, UserRank, Package, PackageState, PackageUpdateConfig, PackageRelease, ReleaseState
 from app.tasks import TaskError, importtasks
-from app.tasks.importtasks import apply_cdb_json, check_update_config, get_meta, make_vcs_release, TIMED_OUT_MESSAGE
+from app.tasks.importtasks import apply_cdb_json, check_update_config, get_meta, import_repo_screenshot, \
+	make_vcs_release, SANDBOX_FAILED_MESSAGE, TIMED_OUT_MESSAGE
 from app.utils.user import make_flask_login_password
+from sandboxed.sandbox import SandboxError
 from ..utils import login
 
 
@@ -313,6 +315,43 @@ def test_check_update_config_soft_timeout(client, git_access, monkeypatch):
 
 	db.session.refresh(package.update_config)
 	assert package.update_config.task_id is not None
+
+
+def raise_sandbox_error(*args, **kwargs):
+	raise SandboxError("bwrap failed: test")
+
+
+def test_get_meta_sandbox_error(client, git_access, monkeypatch):
+	git_access("all")
+	_, maintainer = setup_package(TRUSTED, TRUSTED)
+	monkeypatch.setattr("app.tasks.importtasks.get_meta_impl", raise_sandbox_error)
+
+	with pytest.raises(TaskError, match=SANDBOX_FAILED_MESSAGE):
+		get_meta.apply(args=("https://github.com/minetest-mods/mesecons", "rubenwardy", maintainer.id), throw=True)
+
+
+def test_check_update_config_sandbox_error(client, git_access, monkeypatch):
+	git_access("all")
+	package, _ = setup_package(TRUSTED, TRUSTED, APPROVED)
+	package.update_config = PackageUpdateConfig()
+	db.session.commit()
+	monkeypatch.setattr("app.tasks.importtasks.check_update_config_impl", raise_sandbox_error)
+
+	with pytest.raises(TaskError, match=SANDBOX_FAILED_MESSAGE):
+		check_update_config.apply(args=(package.id,), throw=True)
+
+	db.session.refresh(package.update_config)
+	assert package.update_config.task_id is not None
+
+
+def test_import_repo_screenshot_ignores_sandbox_error(client, git_access, monkeypatch):
+	git_access("all")
+	package, _ = setup_package(TRUSTED, TRUSTED, APPROVED)
+	clone = MagicMock(side_effect=SandboxError("bwrap failed: test"))
+	monkeypatch.setattr("app.tasks.importtasks.clone_repo", clone)
+
+	assert import_repo_screenshot.apply(args=(package.id,), throw=True).result is None
+	clone.assert_called_once()
 
 
 def test_make_vcs_release_soft_timeout_fails_release(client, git_access, monkeypatch):

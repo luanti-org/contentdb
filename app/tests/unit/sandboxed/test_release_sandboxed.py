@@ -10,8 +10,8 @@ import pytest
 
 from sandboxed import git as git_utils
 from sandboxed import sandbox
-from sandboxed.errors import MaliciousContentError, TaskError
-from sandboxed.luanticheck import ContentType, LuantiCheckError
+from sandboxed.errors import LuantiCheckError, MaliciousContentError, TaskError
+from sandboxed.types import ContentType
 from sandboxed.release import check_release_info, get_release_info
 from sandboxed.sandbox import Result
 from app.tests.unit.utils.test_git_hardening import commit_files, make_repo
@@ -288,3 +288,9 @@ def test_head_commit_checked(repo, monkeypatch):
 	monkeypatch.setattr(sandbox, "run", lambda *args, **kwargs: Result(0, b"../../x\n", b"", False, False))
 	with pytest.raises(TaskError, match="Unexpected commit hash"):
 		git_utils.get_head_commit(repo.working_dir, isolate=True)
+
+
+def test_large_cdb_json_is_task_error(tmp_path):
+	path = make_dir(tmp_path, {**MOD, ".cdb.json": '{"long_description": "' + "x" * (2 << 20) + '"}'})
+	with pytest.raises(TaskError, match="too much metadata"):
+		read(path)
