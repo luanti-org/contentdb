@@ -12,7 +12,8 @@ content live in `sandboxed/impl/` (enforced by
 (`bwrap`) sandbox inside the worker container, so that a bug in git, GitPython or our own parsing
 can't reach the config, the uploads or the database.
 
-`ENABLE_SANDBOX` in `config.cfg` turns it on. Without it, the same commands run directly in the worker.
+`ENABLE_SANDBOX` in `config.cfg` turns it on. It must be set: ContentDB won't start without it. When it is
+False, the same commands run directly in the worker.
 
 ## What runs in it
 
