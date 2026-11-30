@@ -6,10 +6,12 @@ import os
 
 import pytest
 
+from git import GitCommandError
+
 from sandboxed import git as git_utils
-from sandboxed import sandbox
+from sandboxed import git_common, sandbox
 from sandboxed.errors import MaliciousContentError, TaskError
-from sandboxed.sandbox import SandboxError
+from sandboxed.sandbox import MAX_ERROR_LENGTH, Result, SandboxError
 from app.tests.unit.utils.test_git import latest_tag_commit, latest_tag_message, latest_tag_name, master_head, \
 	test_branch_head, test_repo
 from app.tests.unit.utils.test_git_hardening import add_gitlink, commit_files, make_repo, set_gitmodule
@@ -162,3 +164,33 @@ def test_worker_checks_sandbox_result(tmp_path, monkeypatch, paths, match):
 def test_run_python_crash():
 	with pytest.raises(SandboxError, match="exit code 1"):
 		sandbox.run_python("no-such-entry", {})
+
+
+def test_git_error_is_capped_and_cleaned(monkeypatch):
+	stderr = b"x" * (2 * MAX_ERROR_LENGTH) + b"fatal: bad\x00\x1b[31m thing\r\n"
+	monkeypatch.setattr(sandbox, "run", lambda *args, **kwargs: Result(128, b"", stderr, False, False))
+	with pytest.raises(GitCommandError) as e:
+		git_common.run_git(["fetch"], 10, isolate=True)
+	message = git_common.git_error_message(e.value)
+	assert "fatal: bad[31m thing\n" in message
+	assert not any(c in message for c in "\x00\x1b\r")
+	# GitPython quotes it
+	assert len(message) <= MAX_ERROR_LENGTH + 2
+
+
+@pytest.mark.parametrize("output", [
+	b"not-a-hash\tHEAD\n",
+	b"A" * 40 + b"\tHEAD\n",
+	b"a" * 41 + b"\tHEAD\n",
+])
+def test_latest_commit_must_be_a_hash(monkeypatch, output):
+	monkeypatch.setattr(sandbox, "run", lambda *args, **kwargs: Result(0, output, b"", False, False))
+	with pytest.raises(TaskError, match="Unexpected commit hash"):
+		git_utils.get_latest_commit(test_repo, ALLOWED_HOSTS)
+
+
+def test_latest_commit_ignores_lines_without_a_tab(monkeypatch):
+	output = b"garbage\n" + b"a" * 40 + b"\tHEAD\n"
+	monkeypatch.setattr(sandbox, "run", lambda *args, **kwargs: Result(0, output, b"", False, False))
+	assert git_utils.get_latest_commit(test_repo, ALLOWED_HOSTS) == "a" * 40
+

@@ -48,6 +48,9 @@ GIT_MEMORY = 4 << 30
 GIT_FILE_SIZE = 2 << 30
 GIT_OUTPUT = 64 << 20
 
+# Kept out of error messages, which are shown to users and stored. The database rejects NUL.
+CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
 
 # Runs git in a sandbox that can only write to work_dir and read read_dir, with network if asked for.
 # Not isolated when `isolate` is False, but git's helper processes are still killed on timeout.
@@ -61,7 +64,7 @@ def run_git(args: List[str], timeout: float, cwd: Optional[str] = None, input: O
 	stdin = b"" if input is None else input.encode("utf-8", "surrogateescape")
 	result = sandbox.run(["git"] + args, box, stdin=stdin, isolate=isolate)
 
-	stderr = result.stderr.decode("utf-8", "replace")
+	stderr = CONTROL_CHARS.sub("", result.stderr[-sandbox.MAX_ERROR_LENGTH:].decode("utf-8", "replace"))
 	if result.timed_out:
 		raise GitCommandError(command, "timeout", f"Timed out after {timeout:.0f} seconds")
 	if result.returncode != 0:

@@ -162,10 +162,13 @@ def get_latest_commit(git_url, allowed_hosts: Collection[str], ref_name=None, *,
 
 	remote_refs = {}
 	for ref in _run_git(["ls-remote", "--", git_url], GIT_TIMEOUT, isolate=isolate, network=True).splitlines():
-		hash_ref_list = ref.split('\t')
-		remote_refs[hash_ref_list[1]] = hash_ref_list[0]
+		commit_hash, _, name = ref.partition("\t")
+		remote_refs[name] = commit_hash
 
-	return remote_refs.get(ref_name)
+	commit = remote_refs.get(ref_name)
+	if commit is not None and not HASH.fullmatch(commit):
+		raise TaskError(f"Unexpected commit hash: {commit!r:.100}")
+	return commit
 
 
 # Read-only git in the sandbox, as a compromised fetch could have planted config for git in the worker to act on

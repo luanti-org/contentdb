@@ -290,6 +290,8 @@ def post_release_check_update(self, release: PackageRelease, path, *, isolate: b
 			previous_release = package.releases.filter(PackageRelease.id != release.id).first()
 			if previous_release and previous_release.commit_hash:
 				release.release_notes = get_release_notes(package.repo, previous_release.commit_hash, release.commit_hash)
+	except SoftTimeLimitExceeded:
+		raise
 	except Exception:
 		# Gracefully just skip making release notes
 		app.logger.warning("Unable to make release notes", exc_info=True)
