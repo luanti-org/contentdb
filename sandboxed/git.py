@@ -11,7 +11,7 @@ import stat
 import tempfile
 import time
 import zlib
-from typing import Collection, List, Optional, Set, Tuple
+from typing import Collection, List, NamedTuple, Optional, Set, Tuple
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 
 import git
@@ -28,6 +28,7 @@ from .git_common import (
 	MAX_ARCHIVE_FILES,
 	ZIP_FILE_ATTRS,
 	check_submodule_path,
+	check_submodule_url,
 	generate_git_url,
 	git_error_message,
 	run_git as _run_git,
@@ -44,47 +45,102 @@ ARCHIVE_FILE_SIZE = 400 << 20
 HASH = re.compile(r"[0-9a-f]{40}")
 
 
-def _submodule_paths(repo_dir: str, work_dir: str, allowed_hosts: Collection[str], isolate: bool) -> List[str]:
-	if not isolate:
-		return impl_git.read_submodule_paths(repo_dir, allowed_hosts)
+class Submodule(NamedTuple):
+	path: str
+	url: str
+	commit: str
 
-	paths = sandbox.run_python("submodule-paths", {"repo_dir": repo_dir, "allowed_hosts": list(allowed_hosts)},
-			Sandbox(ro_paths=[work_dir]))
 
-	# Re-validate sandbox output; accidental duplicates already raised TaskError inside the sandbox
-	if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
-		raise MaliciousContentError(f"Submodule paths are not a list of strings: {paths!r:.200}")
-	for path in paths:
-		check_submodule_path(path)
-	if len({path.lower() for path in paths}) != len(paths):
+def _read_submodules(repo_dir: str, work_dir: str, allowed_hosts: Collection[str], isolate: bool) -> List[Submodule]:
+	if isolate:
+		modules = sandbox.run_python("submodules", {"repo_dir": repo_dir, "allowed_hosts": list(allowed_hosts)},
+				Sandbox(ro_paths=[work_dir]))
+	else:
+		modules = impl_git.read_submodules(repo_dir, allowed_hosts)
+
+	# Checked again in case the sandbox was taken over; accidental mistakes already raised TaskError inside it
+	if not isinstance(modules, list) or not all(isinstance(module, dict) and set(module) == set(Submodule._fields) and
+			all(isinstance(value, str) for value in module.values()) for module in modules):
+		raise MaliciousContentError(f"Submodules are not a list of path, url and commit: {modules!r:.200}")
+	ret = [Submodule(**module) for module in modules]
+	for module in ret:
+		check_submodule_path(module.path)
+		check_submodule_url(module.path, module.url, allowed_hosts)
+		if not HASH.fullmatch(module.commit):
+			raise MaliciousContentError(f"Submodule '{module.path}' has a commit that is not valid: {module.commit!r:.100}")
+	if len({module.path.lower() for module in ret}) != len(ret):
 		raise MaliciousContentError("Submodule paths are not unique")
-	return paths
+	return ret
+
+
+# git checkout leaves an empty folder for each submodule, unless a link or a repo was planted there
+def _submodule_dir(repo_dir: str, path: str) -> str:
+	full_path = repo_dir
+	for part in path.split("/"):
+		full_path = os.path.join(full_path, part)
+		try:
+			is_dir = stat.S_ISDIR(os.lstat(full_path).st_mode)
+		except FileNotFoundError:
+			is_dir = False
+		if not is_dir:
+			raise MaliciousContentError(f"Submodule folder is not a folder: {path!r}")
+	if len(os.listdir(full_path)) > 0:
+		raise MaliciousContentError(f"Submodule folder is not empty: {path!r}")
+	return full_path
+
+
+# Made by the worker, so that what a sandboxed command writes can't change where the repo is or where it fetches from
+def _init_repo(path: str, url: str) -> git.Repo:
+	repo = git.Repo.init(path)
+	repo.git.update_environment(**GIT_ENV)
+	origin = repo.create_remote("origin", url=url)
+	assert origin.exists()
+	return repo
+
+
+def _time_left(deadline: float) -> float:
+	timeout = deadline - time.monotonic()
+	if timeout <= 0:
+		raise TaskError("Timed out fetching submodules")
+	return timeout
+
+
+# Fetches into a new repo that only it can write to, then checks out without network
+def _fetch_submodule(sub_dir: str, module: Submodule, deadline: float, isolate: bool):
+	_init_repo(sub_dir, module.url)
+	try:
+		_run_git(["fetch", "--depth=1", "origin", module.commit], _time_left(deadline), cwd=sub_dir, isolate=isolate,
+				network=True, work_dir=sub_dir)
+	except GitCommandError as e:
+		if e.status == "timeout":
+			raise
+		# Servers that only speak git's protocol v0 refuse to fetch a commit by its hash
+		_run_git(["fetch", "origin"], _time_left(deadline), cwd=sub_dir, isolate=isolate, network=True,
+				work_dir=sub_dir)
+	_run_git(["checkout", "--end-of-options", module.commit, "--"], _time_left(deadline), cwd=sub_dir,
+			isolate=isolate, work_dir=sub_dir)
 
 
 # The worker drives the loop: each level is checked without network before it is fetched
 def _update_submodules(repo_dir: str, work_dir: str, allowed_hosts: Collection[str], deadline: float, isolate: bool,
 		depth: int = 1, count: int = 0) -> int:
-	paths = _submodule_paths(repo_dir, work_dir, allowed_hosts, isolate)
-	if len(paths) == 0:
+	modules = _read_submodules(repo_dir, work_dir, allowed_hosts, isolate)
+	if len(modules) == 0:
 		return count
 
 	if depth > MAX_SUBMODULE_DEPTH:
 		raise TaskError(f"Submodules are nested more than {MAX_SUBMODULE_DEPTH} levels deep")
 
-	count += len(paths)
+	count += len(modules)
 	if count > MAX_SUBMODULES:
 		raise TaskError(f"Too many submodules, the limit is {MAX_SUBMODULES}")
 
-	timeout = deadline - time.monotonic()
-	if timeout <= 0:
-		raise TaskError("Timed out fetching submodules")
+	sub_dirs = [_submodule_dir(repo_dir, module.path) for module in modules]
+	for sub_dir, module in zip(sub_dirs, modules, strict=True):
+		_fetch_submodule(sub_dir, module, deadline, isolate)
 
-	_run_git(["submodule", "update", "--init", "--"] + paths, timeout, cwd=repo_dir, isolate=isolate, network=True,
-			work_dir=work_dir)
-
-	for path in paths:
-		count = _update_submodules(os.path.join(repo_dir, path), work_dir, allowed_hosts, deadline, isolate, depth + 1,
-				count)
+	for sub_dir in sub_dirs:
+		count = _update_submodules(sub_dir, work_dir, allowed_hosts, deadline, isolate, depth + 1, count)
 
 	return count
 
@@ -117,11 +173,7 @@ def clone_repo(url_str, allowed_hosts: Collection[str], ref=None, recursive=Fals
 
 		assert ref != ""
 
-		# Made before anything is fetched, so that what the fetch writes can't change where the repo is
-		repo = git.Repo.init(git_dir)
-		repo.git.update_environment(**GIT_ENV)
-		origin = repo.create_remote("origin", url=git_url)
-		assert origin.exists()
+		repo = _init_repo(git_dir, git_url)
 		if ref is None:
 			_run_git(["fetch", "--depth=1", "origin", "HEAD"], GIT_FETCH_TIMEOUT, cwd=git_dir, isolate=isolate,
 					network=True, work_dir=git_dir)

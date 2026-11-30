@@ -56,6 +56,12 @@ def local_repo(tmp_path, monkeypatch):
 	return path.as_uri(), first, second
 
 
+def skip_submodule_url_check(monkeypatch):
+	"""Lets submodules use local URLs. Only works where the check isn't in a sandbox."""
+	for module in (impl_git, git_utils):
+		monkeypatch.setattr(module, "check_submodule_url", lambda path, url, allowed_hosts: None)
+
+
 @pytest.fixture
 def allow_file_protocol(monkeypatch):
 	monkeypatch.setitem(git_utils.GIT_ENV, "GIT_ALLOW_PROTOCOL", "file")
@@ -408,7 +414,7 @@ def nested_repo(tmp_path, monkeypatch):
 	add_gitlink(top, "orphan")
 
 	monkeypatch.setattr(git_utils, "generate_git_url", lambda url, allowed_hosts: url)
-	monkeypatch.setattr(impl_git, "_check_submodule_url", lambda path, url, allowed_hosts: None)
+	skip_submodule_url_check(monkeypatch)
 	return (tmp_path / "top").as_uri()
 
 
@@ -461,7 +467,7 @@ def test_clone_submodules_share_one_timeout(nested_repo, allow_file_protocol, mo
 		with clone_repo(nested_repo, ref, recursive=True):
 			pass
 
-	assert [args[0] for args in commands].count("submodule") == 1
+	assert [args[0] for args in commands] == ["fetch", "checkout", "fetch"]
 
 
 @pytest.mark.parametrize("ref", [None, "master"])
@@ -486,7 +492,7 @@ def test_clone_rejects_payload_before_fetching(local_repo, allow_file_protocol, 
 		with clone_repo(url, ref, recursive=True):
 			pass
 
-	assert not any(args[0] == "submodule" for args in commands)
+	assert [args[0] for args in commands] == ["fetch", "checkout"]
 	assert not canary.exists()
 
 
@@ -499,7 +505,7 @@ def test_clone_rejects_nested_payload(tmp_path, allow_file_protocol, monkeypatch
 	top = make_repo(tmp_path / "top")
 	add_submodule(top, mid, "mid")
 	monkeypatch.setattr(git_utils, "generate_git_url", lambda url, allowed_hosts: url)
-	monkeypatch.setattr(impl_git, "_check_submodule_url", lambda path, url, allowed_hosts: None)
+	skip_submodule_url_check(monkeypatch)
 
 	with pytest.raises(TaskError, match="path is not allowed"):
 		with clone_repo((tmp_path / "top").as_uri(), ref, recursive=True):
@@ -580,20 +586,25 @@ def test_clone_rejects_corrupt_gitmodules(tmp_path, allow_local_urls, ref):
 		assert os.path.isfile(os.path.join(repo.working_tree_dir, "init.lua"))
 
 
-# Adapted from t7450: nested git dirs for the submodules "hippo" and "hippo/hooks"
+# Adapted from t7450: git would nest the git dirs of the submodules "hippo" and "hippo/hooks" in .git/modules.
+# Each submodule is its own repo in its folder instead.
 @pytest.mark.parametrize("ref", [None, "master"])
-def test_clone_rejects_nested_submodule_git_dirs(tmp_path, allow_local_urls, ref):
+def test_clone_nested_submodule_names(tmp_path, allow_local_urls, ref):
+	url = (tmp_path / "top").as_uri()
 	top = make_repo(tmp_path / "top")
-	commit_files(top, {".gitmodules": '[submodule "hippo"]\n\turl = .\n\tpath = thing1\n' +
-			'[submodule "hippo/hooks"]\n\turl = .\n\tpath = thing2\n'})
+	commit_files(top, {".gitmodules": f'[submodule "hippo"]\n\turl = {url}\n\tpath = thing1\n' +
+			f'[submodule "hippo/hooks"]\n\turl = {url}\n\tpath = thing2\n'})
 	top.git.clone(".", "thing1")
 	top.git.clone(".", "thing2")
 	top.git.add("-A")
 	top.index.commit("nested")
 
-	with pytest.raises(TaskError, match="is inside git dir"):
-		with clone_repo((tmp_path / "top").as_uri(), ref, recursive=True):
-			pass
+	with clone_repo(url, ref, recursive=True) as repo:
+		root = repo.working_tree_dir
+		assert not os.path.exists(os.path.join(root, ".git", "modules"))
+		for path in ["thing1", "thing2"]:
+			assert os.path.isdir(os.path.join(root, path, ".git"))
+			assert os.path.isfile(os.path.join(root, path, ".gitmodules"))
 
 
 # Adapted from git's t7406-submodule-update.sh (CVE-2024-32002). On a case-insensitive
@@ -694,7 +705,7 @@ def test_stalled_server_times_out(stall_server, short_timeouts, temp_root, monke
 def test_stalled_submodule_times_out(local_repo, stall_server, short_timeouts, tmp_path, monkeypatch):
 	url, _, _ = local_repo
 	monkeypatch.setitem(git_utils.GIT_ENV, "GIT_ALLOW_PROTOCOL", "file:http")
-	monkeypatch.setattr(impl_git, "_check_submodule_url", lambda path, url, allowed_hosts: None)
+	skip_submodule_url_check(monkeypatch)
 
 	repo = git.Repo(tmp_path / "origin")
 	(tmp_path / "origin" / ".gitmodules").write_text(f'[submodule "sub"]\n\tpath = sub\n\turl = {stall_server}\n')
@@ -792,7 +803,7 @@ def build_repo(tmp_path: Path, files: dict, sub_files: Optional[dict] = None, su
 @pytest.fixture
 def allow_local_urls(allow_file_protocol, monkeypatch):
 	monkeypatch.setattr(git_utils, "generate_git_url", lambda url, allowed_hosts: url)
-	monkeypatch.setattr(impl_git, "_check_submodule_url", lambda path, url, allowed_hosts: None)
+	skip_submodule_url_check(monkeypatch)
 
 
 @pytest.fixture
