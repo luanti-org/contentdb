@@ -22,6 +22,7 @@ t see-app        "ls /home/cdb/app"
 t see-venv       "ls /home/cdb/.venv"
 t see-etc        "cat /etc/passwd"
 t see-processes  "grep -l py[t]est /proc/[0-9]*/cmdline"
+t write-root     "touch /x"
 t write-usr      "touch /usr/x"
 t write-dev      "touch /dev/x"
 t userns         "python3 -I -c 'import os; os.unshare(os.CLONE_NEWUSER)'"
@@ -40,7 +41,7 @@ def test_escape():
 	results = dict(line.split(" ")[::-1] for line in result.stdout.decode().splitlines())
 	assert results.pop("write-tmp") == "ALLOWED"
 	assert {k: v for k, v in results.items() if v != "blocked"} == {}
-	assert len(results) == 13
+	assert len(results) == 14
 
 
 def test_environment_is_cleared():

@@ -376,14 +376,8 @@ def test_make_vcs_release_soft_timeout_fails_release(client, git_access, monkeyp
 	assert release.task_id is not None
 
 
-@pytest.mark.parametrize("access,makes_notes", [
-	("none", False),
-	("trusted", False),
-	("all", True),
-])
-def test_zip_release_notes_require_git_access(client, git_access, monkeypatch, tmp_path, access, makes_notes):
-	"""Zip releases can be given a commit hash through the API, which would otherwise fetch the repo"""
-	git_access(access)
+def setup_release_after_commit(tmp_path) -> tuple[Package, PackageRelease]:
+	"""A release with a commit hash after one that has one too, which makes release notes, and its files"""
 	package, _ = setup_package(MEMBER, MEMBER)
 	package.repo = "https://github.com/minetest-mods/mesecons"
 
@@ -396,13 +390,25 @@ def test_zip_release_notes_require_git_access(client, git_access, monkeypatch, t
 		db.session.add(release)
 	db.session.commit()
 
-	get_release_notes = MagicMock(return_value="- Change")
-	monkeypatch.setattr(importtasks, "get_release_notes", get_release_notes)
-
 	(tmp_path / "mod.conf").write_text("name = mesecons\n")
 	(tmp_path / "init.lua").write_text("")
 	(tmp_path / "LICENSE.txt").write_text("MIT")
-	release = PackageRelease.query.filter_by(package_id=package.id, name="v2").one()
+	return package, PackageRelease.query.filter_by(package_id=package.id, name="v2").one()
+
+
+@pytest.mark.parametrize("access,makes_notes", [
+	("none", False),
+	("trusted", False),
+	("all", True),
+])
+def test_zip_release_notes_require_git_access(client, git_access, monkeypatch, tmp_path, access, makes_notes):
+	"""Zip releases can be given a commit hash through the API, which would otherwise fetch the repo"""
+	git_access(access)
+	package, release = setup_release_after_commit(tmp_path)
+
+	get_release_notes = MagicMock(return_value="- Change")
+	monkeypatch.setattr(importtasks, "get_release_notes", get_release_notes)
+
 	importtasks.post_release_check_update(None, release, str(tmp_path), isolate=False)
 
 	if makes_notes:
@@ -411,3 +417,21 @@ def test_zip_release_notes_require_git_access(client, git_access, monkeypatch, t
 	else:
 		get_release_notes.assert_not_called()
 		assert release.release_notes is None
+
+
+@pytest.mark.parametrize("error, swallowed", [
+	(RuntimeError("fetch failed"), True),
+	(SoftTimeLimitExceeded(), False),
+])
+def test_release_notes_failure(client, git_access, monkeypatch, tmp_path, error, swallowed):
+	"""Release notes are optional, but the task's soft time limit must still stop it"""
+	git_access("all")
+	_, release = setup_release_after_commit(tmp_path)
+	monkeypatch.setattr(importtasks, "get_release_notes", MagicMock(side_effect=error))
+
+	if swallowed:
+		importtasks.post_release_check_update(None, release, str(tmp_path), isolate=False)
+		assert release.release_notes is None
+	else:
+		with pytest.raises(SoftTimeLimitExceeded):
+			importtasks.post_release_check_update(None, release, str(tmp_path), isolate=False)

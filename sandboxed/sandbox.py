@@ -125,7 +125,8 @@ def bwrap_args(box: Sandbox, status_fd: Optional[int] = None) -> list[str]:
 		args += ["--bind", path, path]
 	for key, value in sandbox_env(box).items():
 		args += ["--setenv", key, value]
-	args += ["--chdir", box.cwd or TMP, "--"]
+	# bwrap's root is a tmpfs with no size limit
+	args += ["--remount-ro", "/", "--chdir", box.cwd or TMP, "--"]
 	return args
 
 
