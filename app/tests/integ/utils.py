@@ -4,7 +4,8 @@
 
 import pytest
 import json
-from sqlalchemy import text
+from contextlib import contextmanager
+from sqlalchemy import event, text
 
 from app.models import db, User, License, Package, PackageState, PackageType
 from app.default_data import populate
@@ -102,3 +103,21 @@ def logout(client):
 
 def is_logged_in(rv):
 	return b"/user/login/" not in rv.data and b"/user/logout/" in rv.data
+
+
+@contextmanager
+def count_queries():
+	"""
+	Records the SQL statements run inside the block. Call `db.session.expire_all()` first, so objects already loaded
+	by the test don't hide lazy loads.
+	"""
+	queries: list[str] = []
+
+	def before_cursor_execute(conn, cursor, statement, parameters, context, executemany):
+		queries.append(statement)
+
+	event.listen(db.engine, "before_cursor_execute", before_cursor_execute)
+	try:
+		yield queries
+	finally:
+		event.remove(db.engine, "before_cursor_execute", before_cursor_execute)
