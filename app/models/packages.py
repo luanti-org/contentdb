@@ -992,8 +992,11 @@ class Package(Model):
 
 		return ret
 
-	def get_review_descriptor(self):
-		[positive, neutral, negative] = self.get_review_summary()
+	def get_review_descriptor(self, summary: typing.Optional[list[int]] = None):
+		"""
+		`summary` is this package's entry from `get_review_summaries`, to avoid a query per package in lists
+		"""
+		[positive, neutral, negative] = summary if summary is not None else self.get_review_summary()
 		total = positive + negative
 		if total == 0:
 			return [lazy_gettext("None yet"), ""]
