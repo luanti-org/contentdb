@@ -18,6 +18,18 @@ from .models import db, PackageType, Package, ForumTopic, License, LuantiRelease
 from app.utils.misc import is_yes
 
 
+def package_tile_options():
+	"""
+	Query options that load only what `render_pkgtile` (macros/packagegridtile.html) uses. Accessing any other
+	column raises, so add new fields here if the tile starts using them.
+	"""
+	return (
+		load_only(Package.name, Package.title, Package.short_desc, Package.state, raiseload=True),
+		joinedload(Package.author).load_only(User.username, User.display_name, raiseload=True),
+		selectinload(Package.main_screenshot),
+	)
+
+
 class QueryBuilder:
 	emit_http_errors: bool
 	limit: Optional[int]
@@ -345,11 +357,7 @@ class QueryBuilder:
 		# selectinload rather than subqueryload: subqueryload re-runs the main query, which picks different
 		# packages when it's ordered by random(), so they'd be missing their screenshots
 		if for_tiles:
-			query = query.options(
-				load_only(Package.name, Package.title, Package.short_desc, Package.state, raiseload=True),
-				joinedload(Package.author).load_only(User.username, User.display_name, raiseload=True),
-				selectinload(Package.main_screenshot),
-			)
+			query = query.options(*package_tile_options())
 		else:
 			query = query.options(
 				joinedload(Package.author),

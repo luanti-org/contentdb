@@ -12,10 +12,10 @@
 	<h2>{{ _("Provided By") }}</h2>
 
 	<h3>{{ _("Mods") }}</h3>
-	{{ render_pkggrid(modname.packages.filter_by(type="MOD", state="APPROVED").all()) }}
+	{{ render_pkggrid(mod_providers, review_summaries=review_summaries) }}
 
 	<h3>{{ _("Games") }}</h3>
-	{{ render_pkggrid(modname.packages.filter_by(type="GAME", state="APPROVED").all()) }}
+	{{ render_pkggrid(game_providers, review_summaries=review_summaries) }}
 
 	{% if similar_topics %}
 		<h3>{{ _("Forum Topics") }}</h3>
@@ -33,8 +33,8 @@
 	{% endif %}
 
 	<h2>{{ _("Required By") }}</h2>
-	{{ render_pkggrid(dependers) }}
+	{{ render_pkggrid(dependers, review_summaries=review_summaries) }}
 
 	<h2>{{ _("Optionally Used By") }}</h2>
-	{{ render_pkggrid(optional_dependers) }}
+	{{ render_pkggrid(optional_dependers, review_summaries=review_summaries) }}
 {% endblock %}

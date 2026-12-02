@@ -4,7 +4,8 @@
 
 from flask import Blueprint, redirect, render_template, abort
 from sqlalchemy import func
-from app.models import MetaPackage, Package, db, Dependency, PackageState, ForumTopic
+from app.models import MetaPackage, Package, db, Dependency, PackageState, PackageType, ForumTopic
+from app.querybuilder import package_tile_options
 
 bp = Blueprint("modnames", __name__)
 
@@ -29,21 +30,29 @@ def view(name):
 	if modname is None:
 		abort(404)
 
-	dependers = db.session.query(Package) \
-		.select_from(MetaPackage) \
-		.filter(MetaPackage.name==name) \
-		.join(MetaPackage.dependencies) \
-		.join(Dependency.depender) \
-		.filter(Dependency.optional==False, Package.state==PackageState.APPROVED) \
-		.all()
+	def get_dependers(optional: bool):
+		return db.session.query(Package) \
+			.select_from(MetaPackage) \
+			.filter(MetaPackage.name==name) \
+			.join(MetaPackage.dependencies) \
+			.join(Dependency.depender) \
+			.filter(Dependency.optional==optional, Package.state==PackageState.APPROVED) \
+			.options(*package_tile_options()) \
+			.all()
 
-	optional_dependers = db.session.query(Package) \
-		.select_from(MetaPackage) \
-		.filter(MetaPackage.name==name) \
-		.join(MetaPackage.dependencies) \
-		.join(Dependency.depender) \
-		.filter(Dependency.optional==True, Package.state==PackageState.APPROVED) \
-		.all()
+	def get_providers(type_: PackageType):
+		return modname.packages \
+			.filter_by(type=type_, state=PackageState.APPROVED) \
+			.options(*package_tile_options()) \
+			.all()
+
+	# Popular mod names, like "default", have many dependers, so tiles are loaded in bulk
+	dependers = get_dependers(False)
+	optional_dependers = get_dependers(True)
+	mod_providers = get_providers(PackageType.MOD)
+	game_providers = get_providers(PackageType.GAME)
+	review_summaries = Package.get_review_summaries(
+			[x.id for x in dependers + optional_dependers + mod_providers + game_providers])
 
 	similar_topics = ForumTopic.query \
 		.filter_by(name=name) \
@@ -52,6 +61,7 @@ def view(name):
 		.all()
 
 	return render_template("modnames/view.html", modname=modname,
-			dependers=dependers, optional_dependers=optional_dependers,
+			mod_providers=mod_providers, game_providers=game_providers,
+			dependers=dependers, optional_dependers=optional_dependers, review_summaries=review_summaries,
 			similar_topics=similar_topics,
 			noindex=len(dependers) + len(optional_dependers) < 2)

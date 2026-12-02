@@ -1,4 +1,4 @@
-{% macro render_pkgtile(package, show_author) -%}
+{% macro render_pkgtile(package, show_author, review_summary=None) -%}
 	{% set meta = package.get_translated(load_desc=False) %}
 	<a class="packagetile flex-fill" href="{{ package.get_url('packages.view') }}">
 		<div class="packagecard">
@@ -25,7 +25,7 @@
 					{{ meta.short_desc }}
 				</p>
 				<p>
-					{% set review_descriptor = package.get_review_descriptor() %}
+					{% set review_descriptor = package.get_review_descriptor(review_summary) %}
 					{{ _("Reviews") }}:
 					<span class="{{ review_descriptor[1] }}">
 						{{ review_descriptor[0] }}
@@ -36,10 +36,11 @@
 	</a>
 {% endmacro %}
 
-{% macro render_pkggrid(packages, show_author=True) -%}
+{#- review_summaries: optional, from Package.get_review_summaries, to avoid a query per tile -#}
+{% macro render_pkggrid(packages, show_author=True, review_summaries=None) -%}
 	<div class="grid-300px gap-2 p-0">
 		{% for p in packages %}
-			{{ render_pkgtile(p, show_author) }}
+			{{ render_pkgtile(p, show_author, review_summaries[p.id] if review_summaries is not none else None) }}
 		{% else %}
 			<p class="packagetile"><i>{{ _("No packages available") }}</i></p>
 		{% endfor %}
