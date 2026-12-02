@@ -4,27 +4,10 @@
 
 """/todo/tags/, the list of packages and their tags"""
 
-from contextlib import contextmanager
-
-from sqlalchemy import event
-
 from app.blueprints.todo import editor
 from app.models import db, PackageType, Tag, TagKind, UserRank
 from ..factories import create_package, create_user, login_as, client_request
-
-
-@contextmanager
-def count_queries():
-	queries: list[str] = []
-
-	def before_cursor_execute(conn, cursor, statement, parameters, context, executemany):
-		queries.append(statement)
-
-	event.listen(db.engine, "before_cursor_execute", before_cursor_execute)
-	try:
-		yield queries
-	finally:
-		event.remove(db.engine, "before_cursor_execute", before_cursor_execute)
+from ..utils import count_queries
 
 
 def make_packages(start: int, count: int):
