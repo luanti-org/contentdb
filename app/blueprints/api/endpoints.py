@@ -590,7 +590,9 @@ def package_scores():
 	qb = QueryBuilder(request.args)
 	query = qb.build_package_query()
 
-	pkgs = [package.as_score_dict() for package in query.all()]
+	packages = query.all()
+	summaries = Package.get_review_summaries([package.id for package in packages])
+	pkgs = [package.as_score_dict(summaries[package.id]) for package in packages]
 	return jsonify(pkgs)
 
 

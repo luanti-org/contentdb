@@ -926,8 +926,12 @@ class Package(Model):
 
 		return states
 
-	def as_score_dict(self):
-		reviews = self.get_review_summary()
+	def as_score_dict(self, reviews: typing.Optional[list[int]] = None):
+		"""
+		`reviews` is this package's entry from `get_review_summaries`, to avoid a query per package in lists
+		"""
+		if reviews is None:
+			reviews = self.get_review_summary()
 		return {
 			"author": self.author.username,
 			"name": self.name,
@@ -954,26 +958,39 @@ class Package(Model):
 		elif self.type == PackageType.GAME:
 			return "game.conf"
 
-	def get_review_summary(self):
+	def get_review_summary(self) -> list[int]:
+		"""
+		Returns [positive, neutral, negative] counts of approved reviews
+		"""
+		return Package.get_review_summaries([self.id])[self.id]
+
+	@staticmethod
+	def get_review_summaries(package_ids: typing.Iterable[int]) -> dict[int, list[int]]:
+		"""
+		Returns [positive, neutral, negative] counts of approved reviews for each package, in one query.
+		Every requested id is in the result, including packages without reviews.
+		"""
 		from app.models import PackageReview
-		rows = (db.session.query(PackageReview.rating, func.count(PackageReview.id))
+
+		ret = {package_id: [0, 0, 0] for package_id in package_ids}
+		if not ret:
+			return ret
+
+		rows = (db.session.query(PackageReview.package_id, PackageReview.rating, func.count(PackageReview.id))
 			.select_from(PackageReview)
-			.where(PackageReview.package_id == self.id, PackageReview.approved == True)
-			.group_by(PackageReview.rating)
+			.where(PackageReview.package_id.in_(ret.keys()), PackageReview.approved == True)
+			.group_by(PackageReview.package_id, PackageReview.rating)
 			.all())
 
-		negative = 0
-		neutral = 0
-		positive = 0
-		for rating, count in rows:
+		for package_id, rating, count in rows:
 			if rating > 3:
-				positive += count
+				ret[package_id][0] += count
 			elif rating == 3:
-				neutral += count
+				ret[package_id][1] += count
 			else:
-				negative += count
+				ret[package_id][2] += count
 
-		return [positive, neutral, negative]
+		return ret
 
 	def get_review_descriptor(self):
 		[positive, neutral, negative] = self.get_review_summary()
