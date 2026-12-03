@@ -8,9 +8,9 @@ API endpoints that list many packages or reviews. These timed out in production 
 
 from typing import Any
 
-from app.models import db
+from app.models import db, CollectionPackage
 from ..factories import create_user, create_package, create_release, create_screenshot, create_review, \
-	client_request
+	create_collection, client_request
 from ..utils import count_queries
 
 
@@ -65,3 +65,36 @@ def test_scores_queries_dont_grow_with_packages(client):
 	many = get_query_count(client, "/api/scores/")
 
 	assert many == few
+
+
+def test_collection_view_queries_dont_grow_with_packages(client):
+	owner = create_user("owner")
+	collection = create_collection(owner, make_packages(0, 2))
+	few = get_query_count(client, "/api/collections/owner/favorites/")
+
+	collection = db.session.merge(collection)
+	for package in make_packages(2, 10):
+		item = CollectionPackage()
+		item.package = package
+		item.collection = collection
+		db.session.add(item)
+	db.session.commit()
+	many = get_query_count(client, "/api/collections/owner/favorites/")
+
+	assert many == few
+
+
+def test_collection_view_release(client):
+	"""Each item has its package's latest approved release, or None"""
+	owner = create_user("owner")
+	with_releases = create_package("withreleases", owner)
+	create_release(with_releases, "1.0")
+	latest = create_release(with_releases, "2.0")
+	create_release(with_releases, "3.0", approved=False)
+	without_release = create_package("withoutrelease", owner)
+	create_release(without_release, "1.0", approved=False)
+	create_collection(owner, [with_releases, without_release])
+
+	data = get_json(client, "/api/collections/owner/favorites/")
+	releases = {x["package"]["name"]: x["package"]["release"] for x in data["items"]}
+	assert releases == {"withreleases": latest.id, "withoutrelease": None}
