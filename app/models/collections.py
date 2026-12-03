@@ -3,6 +3,7 @@
 # Copyright (C) 2018-2025 rubenwardy <rw@rubenwardy>
 
 import datetime
+from typing import Optional
 
 from flask import url_for, current_app
 
@@ -23,9 +24,14 @@ class CollectionPackage(Model):
 
 	collection_description_nonempty = db.CheckConstraint("description = NULL OR description != ''")
 
-	def as_dict(self):
+	def as_dict(self, release_id: Optional[int] = None, release_prefetched: bool = False):
+		"""
+		With `release_prefetched`, `release_id` is the package's download release (None if it has none), looked up
+		by the caller for all items at once. Otherwise it's looked up per package
+		"""
 		return {
-			"package": self.package.as_short_dict(current_app.config["BASE_URL"]),
+			"package": self.package.as_short_dict(current_app.config["BASE_URL"], release_id=release_id,
+					no_load=release_prefetched),
 			"order": self.order,
 			"description": self.description,
 			"created_at": self.created_at.isoformat(),

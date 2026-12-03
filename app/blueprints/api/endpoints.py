@@ -17,7 +17,7 @@ from app.uploads import delete_upload_after_commit
 from app.domain.graphs import get_package_stats, get_package_stats_for_user, get_all_package_stats
 from app.markdown import render_markdown
 from app.models import Tag, PackageState, PackageType, Package, db, PackageRelease, Permission, \
-	LuantiRelease, APIToken, PackageScreenshot, License, ContentWarning, User, PackageReview, Thread, Collection, \
+	LuantiRelease, APIToken, PackageScreenshot, License, ContentWarning, User, PackageReview, Thread, Collection, CollectionPackage, \
 	PackageAlias, Language, ReleaseState, PackageDailyStats, AuditSeverity, Dashboard
 from app.querybuilder import QueryBuilder
 from app.utils.models import is_package_page, add_audit_log, add_audit_log_on_package
@@ -932,12 +932,26 @@ def collection_view(token, author, name):
 	if not collection.check_perm(user, Permission.VIEW_COLLECTION):
 		error(404, "Collection not found")
 
-	items = collection.items.all()
+	items = collection.items.options(
+		joinedload(CollectionPackage.package).joinedload(Package.author),
+		joinedload(CollectionPackage.package).selectinload(Package.main_screenshot),
+		joinedload(CollectionPackage.package).selectinload(Package.aliases),
+	).all()
 	if not collection.check_perm(user, Permission.EDIT_COLLECTION):
 		items = [x for x in items if x.package.check_perm(user, Permission.VIEW_PACKAGE)]
 
+	# Latest approved release of each package in one query, as for /api/packages/,
+	# rather than loading every release of every package
+	release_ids = {}
+	if items:
+		release_ids = dict(db.session.query(PackageRelease.package_id, func.max(PackageRelease.id))
+				.filter(PackageRelease.state == ReleaseState.APPROVED,
+					PackageRelease.package_id.in_([x.package_id for x in items]))
+				.group_by(PackageRelease.package_id)
+				.all())
+
 	ret = collection.as_dict()
-	ret["items"] = [x.as_dict() for x in items]
+	ret["items"] = [x.as_dict(release_id=release_ids.get(x.package_id), release_prefetched=True) for x in items]
 	return jsonify(ret)
 
 
