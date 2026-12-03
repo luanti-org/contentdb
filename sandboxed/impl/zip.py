@@ -5,7 +5,7 @@
 import os
 from zipfile import ZipFile, BadZipFile
 
-from app.tasks import TaskError, MaliciousContentError
+from ..errors import TaskError, MaliciousContentError
 
 
 def check_zip_file(temp_dir: str, zf: ZipFile):
