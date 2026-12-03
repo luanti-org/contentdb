@@ -98,3 +98,16 @@ def test_collection_view_release(client):
 	data = get_json(client, "/api/collections/owner/favorites/")
 	releases = {x["package"]["name"]: x["package"]["release"] for x in data["items"]}
 	assert releases == {"withreleases": latest.id, "withoutrelease": None}
+
+
+def test_dependencies_with_limit(client):
+	"""`limit` caps the page size, as paginate() can't count a query with a LIMIT"""
+	make_packages(0, 3)
+
+	data = get_json(client, "/api/dependencies/?limit=2")
+	assert data["per_page"] == 2
+	assert data["total"] == 3
+	assert len(data["items"]) == 2
+
+	data = get_json(client, "/api/dependencies/?lucky=1")
+	assert len(data["items"]) == 1

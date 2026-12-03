@@ -696,7 +696,6 @@ def languages():
 @cached(300)
 def all_deps():
 	qb = QueryBuilder(request.args)
-	query = qb.build_package_query()
 
 	def format_pkg(pkg: Package):
 		return {
@@ -710,6 +709,11 @@ def all_deps():
 
 	page = get_int_or_abort(request.args.get("page"), 1)
 	num = min(get_int_or_abort(request.args.get("n"), 100), 300)
+	# paginate() can't count a query that has a LIMIT, so `limit` (and `lucky`) cap the page size instead
+	if qb.limit is not None and qb.limit > 0:
+		num = min(num, qb.limit)
+	qb.limit = None
+	query = qb.build_package_query()
 	pagination: flask_sqlalchemy.Pagination = query.paginate(page=page, per_page=num)
 	return jsonify({
 		"page": pagination.page,
