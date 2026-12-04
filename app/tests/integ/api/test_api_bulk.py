@@ -111,3 +111,19 @@ def test_dependencies_with_limit(client):
 
 	data = get_json(client, "/api/dependencies/?lucky=1")
 	assert len(data["items"]) == 1
+
+
+def test_reviews_skip_review_without_thread(client):
+	author = create_user("author")
+	package = create_package("pkg", author)
+	create_review(create_user("kept"), package)
+	orphan = create_review(create_user("orphan"), package)
+	orphan.thread.review = None
+	db.session.commit()
+
+	data = get_json(client, "/api/reviews/")
+	assert [x["user"]["username"] for x in data["items"]] == ["kept"]
+	assert data["total"] == 1
+
+	data = get_json(client, "/api/packages/author/pkg/reviews/")
+	assert [x["user"]["username"] for x in data] == ["kept"]
