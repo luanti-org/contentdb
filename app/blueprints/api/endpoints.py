@@ -520,7 +520,8 @@ def set_cover_image(token: APIToken, package: Package):
 @cors_allowed
 @cached(300)
 def list_reviews(package):
-	reviews = package.reviews.filter_by(approved=True)
+	# Skip reviews whose thread is missing, which as_dict needs
+	reviews = package.reviews.filter_by(approved=True).filter(PackageReview.thread.has())
 	return jsonify([review.as_dict() for review in reviews])
 
 
@@ -531,7 +532,8 @@ def list_all_reviews():
 	page = get_int_or_abort(request.args.get("page"), 1)
 	num = min(get_int_or_abort(request.args.get("n"), 100), 200)
 
-	query = PackageReview.query.filter_by(approved=True)
+	# Skip reviews whose thread is missing, which as_dict needs
+	query = PackageReview.query.filter_by(approved=True).filter(PackageReview.thread.has())
 	query = query.options(joinedload(PackageReview.author), joinedload(PackageReview.package))
 
 	if "for_user" in request.args:
