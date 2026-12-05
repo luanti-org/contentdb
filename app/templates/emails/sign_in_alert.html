@@ -1,0 +1,34 @@
+<p>
+	{{ _("Your ContentDB account %(username)s was just signed in to.", username=user.username) }}
+</p>
+
+<table style="border-collapse: collapse; margin: 1em 0;">
+	<tr>
+		<th style="text-align: left; padding: 0.2em 1em 0.2em 0;">{{ _("Device") }}</th>
+		<td>{{ device }}</td>
+	</tr>
+	<tr>
+		<th style="text-align: left; padding: 0.2em 1em 0.2em 0;">{{ _("Approximate location") }}</th>
+		<td>{{ location }}</td>
+	</tr>
+	<tr>
+		<th style="text-align: left; padding: 0.2em 1em 0.2em 0;">{{ _("Time") }}</th>
+		<td>{{ time }}</td>
+	</tr>
+</table>
+
+<p>
+	{{ _("If this was you, you don't need to do anything.") }}
+</p>
+
+<p>
+	<strong>{{ _("If this wasn't you, log in and change your password now. This signs out all other sessions.") }}</strong>
+</p>
+
+<a class="btn" href="{{ change_password_url }}">
+	{{ _("Change Password") }}
+</a>
+
+<p>
+	<a href="{{ account_url }}">{{ _("See where you're signed in") }}</a>
+</p>

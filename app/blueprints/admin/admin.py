@@ -61,7 +61,7 @@ def switch_user():
 		elif not user.is_active:
 			flash("Unable to login as user", "danger")
 		else:
-			login_user_with_session(user, cancel_deletion=False, fresh=False)
+			login_user_with_session(user, cancel_deletion=False, fresh=False, alert=False)
 
 			add_audit_log(AuditSeverity.MODERATION, admin, f"Switched user to {user.username}",
 					url_for("users.profile", username=user.username))

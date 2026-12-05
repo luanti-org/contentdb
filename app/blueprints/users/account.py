@@ -446,7 +446,8 @@ def verify_email():
 	if ver.is_password_reset:
 		end_user_sessions(user)
 		user.password = None
-		login_user_with_session(user)
+		# The user has just shown they have the email, so emailing them about it isn't useful
+		login_user_with_session(user, alert=False)
 
 		return redirect(url_for("users.set_password"))
 

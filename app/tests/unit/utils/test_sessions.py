@@ -9,7 +9,7 @@ from babel import Locale
 
 from app import app
 from app.utils import sessions
-from app.utils.sessions import describe_platform, describe_location
+from app.utils.sessions import describe_platform, describe_location, describe_os
 
 
 @pytest.fixture(autouse=True)
@@ -34,6 +34,19 @@ def request_context(monkeypatch):
 ])
 def test_describe_platform(user_agent, expected):
 	assert describe_platform(user_agent) == expected
+
+
+@pytest.mark.parametrize("user_agent, expected", [
+	("Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0", "Linux"),
+	("Mozilla/5.0 (Android 14; Mobile; rv:132.0) Gecko/132.0 Firefox/132.0", "Android"),
+	("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 "
+		"Safari/537.36", "Windows"),
+	("not a browser", None),
+	("", None),
+	(None, None),
+])
+def test_describe_os(user_agent, expected):
+	assert describe_os(user_agent) == expected
 
 
 class FakeReader:

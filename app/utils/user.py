@@ -45,12 +45,13 @@ def _unwrap_user(user: User) -> User:
 
 
 def login_user_with_session(user: User, remember: bool = False, force: bool = False, cancel_deletion: bool = True,
-		fresh: bool = True) -> bool:
+		fresh: bool = True, alert: bool = True) -> bool:
 	"""
 	Starts a new login session and logs the user into it.
 	Use this instead of flask_login.login_user.
 	Logging in cancels a pending account deletion, unless cancel_deletion is False (such as when an admin switches user).
 	The session is fresh, allowing sensitive actions for UserSession.FRESH_FOR, unless fresh is False.
+	Emails some users about the sign in (see should_alert_sign_in), unless alert is False.
 	Commits the database session.
 	"""
 	user = _unwrap_user(user)
@@ -75,6 +76,11 @@ def login_user_with_session(user: User, remember: bool = False, force: bool = Fa
 			flash(gettext("Your account deletion has been cancelled"), "success")
 
 	db.session.commit()
+
+	if alert:
+		from app.domain.sign_in_alerts import should_alert_sign_in, send_sign_in_alert
+		if should_alert_sign_in(user):
+			send_sign_in_alert(user, user_session)
 
 	user._session_token = token
 	user._session_id = user_session.id

@@ -35,6 +35,17 @@ def describe_platform(user_agent: Optional[str]) -> Optional[str]:
 	return browser or os_name
 
 
+def describe_os(user_agent: Optional[str]) -> Optional[str]:
+	"""
+	Returns the operating system, such as "Linux", or None if it isn't known.
+	"""
+	if not user_agent:
+		return None
+
+	os_name = user_agents.parse(user_agent).os.family
+	return os_name if os_name != UNKNOWN_FAMILY else None
+
+
 _reader_lock = threading.Lock()
 # (path, modification time, reader) of the open database
 _reader: Optional[tuple[str, float, maxminddb.Reader]] = None
