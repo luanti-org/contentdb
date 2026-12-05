@@ -71,7 +71,7 @@ dev = [
 
 [tool.mypy]
 python_version = "3.14"
-files = ["app"]
+files = ["app", "sandboxed"]
 check_untyped_defs = true
 
 # Libraries with no published stubs or py.typed marker
@@ -94,7 +94,7 @@ ignore_missing_imports = true
 
 [tool.ruff]
 target-version = "py314"
-src = ["app"]
+src = ["app", "sandboxed"]
 extend-exclude = ["migrations"]
 
 [tool.ruff.format]

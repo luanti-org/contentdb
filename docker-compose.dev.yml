@@ -12,6 +12,7 @@ services:
     volumes:
       # For hot reloading during development
       - "./app:/home/cdb/app"
+      - "./sandboxed:/home/cdb/sandboxed"
       - "./utils:/home/cdb/utils"
       - "./migrations:/home/cdb/migrations"
 
@@ -22,6 +23,7 @@ services:
     volumes:
       # For hot reloading during development
       - "./app:/home/cdb/app"
+      - "./sandboxed:/home/cdb/sandboxed"
 
   beat:
     image: "contentdb:dev"

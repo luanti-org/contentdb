@@ -8,7 +8,7 @@ from zipfile import ZipFile, ZipInfo
 import pytest
 
 from app.tasks import TaskError, MaliciousContentError
-from app.utils.zip import check_zip_file, safe_extract_zip
+from sandboxed.impl.zip import check_zip_file, safe_extract_zip
 
 
 def make_temp_dir(tmp_path):
