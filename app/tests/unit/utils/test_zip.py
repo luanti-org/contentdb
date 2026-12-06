@@ -94,6 +94,44 @@ def test_check_zip_file_rejects_drive_letter(tmp_path):
 	assert check_zip(tmp_path, "C:\\evil.txt") == ZipCheckResult.INVALID_NAME
 
 
+@pytest.mark.parametrize("filename", [
+	"mymod/.git/HEAD",
+	".git/config",
+	"mymod/submodule/.git",
+	".git",
+	"mymod\\.git\\HEAD",
+])
+def test_check_zip_file_rejects_git(tmp_path, filename):
+	assert check_zip(tmp_path, "mymod/init.lua", filename) == ZipCheckResult.CONTAINS_GIT
+
+
+def test_check_zip_file_allows_non_git_dot_names(tmp_path):
+	assert check_zip(
+		tmp_path,
+		"mymod/init.lua",
+		"mymod/mod.conf",
+		"mymod/.gitignore",
+		"mymod/.gitattributes",
+		"mymod/.github/workflows/test.yml",
+		"mymod/foo.git",
+		"mymod/.git_old/HEAD",
+	) == ZipCheckResult.OK
+
+
+def test_check_zip_file_git_path_traversal_stays_malicious(tmp_path):
+	assert check_zip(tmp_path, "../.git/config") == ZipCheckResult.PATH_TRAVERSAL
+
+
+def test_check_zip_file_git_error_message(tmp_path, capsys):
+	archive = make_zip(tmp_path, {"mymod/.git/HEAD": ""})
+	with ZipFile(archive, "r") as zf, pytest.raises(TaskError) as exc_info:
+		check_zip_file(str(make_temp_dir(tmp_path)), zf)
+
+	assert "contains a .git file or folder" in str(exc_info.value)
+	assert "mymod" not in str(exc_info.value)
+	assert ".git" in capsys.readouterr().err
+
+
 def test_check_zip_file_rejects_symlink_and_special(tmp_path):
 	for mode in (0o120777, 0o010644, 0o060644):
 		info = ZipInfo("link")

@@ -25,6 +25,7 @@ class ZipCheckResult(enum.Enum):
 	INVALID_NAME = "invalid name"
 	UNSUPPORTED_ENTRY = "unsupported entry"
 	MALFORMED = "malformed"
+	CONTAINS_GIT = "contains a .git file or folder"
 	# Can't be made by accident, so is treated as malicious
 	PATH_TRAVERSAL = "path traversal"
 
@@ -56,6 +57,9 @@ def _member_problem(temp_dir: str, real_temp_dir: str, member: ZipInfo) -> Optio
 		file_path = os.path.realpath(os.path.join(temp_dir, candidate))
 		if os.path.commonpath([real_temp_dir, file_path]) != real_temp_dir:
 			return ZipCheckResult.PATH_TRAVERSAL, "has path traversal"
+
+	if ".git" in normalized.split("/"):
+		return ZipCheckResult.CONTAINS_GIT, "is inside a .git file or folder"
 
 	return None
 
