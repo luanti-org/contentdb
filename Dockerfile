@@ -2,7 +2,7 @@
 # BUILD
 #
 
-FROM python:3.14.9-alpine AS builder
+FROM python:3.14.10-alpine AS builder
 
 RUN apk add --no-cache uv gcc g++ musl-dev postgresql-dev
 
@@ -24,7 +24,7 @@ RUN .venv/bin/pybabel compile -d translations
 # RUNTIME
 #
 
-FROM python:3.14.9-alpine
+FROM python:3.14.10-alpine
 
 LABEL org.opencontainers.image.source=https://github.com/luanti-org/contentdb
 LABEL org.opencontainers.image.description="Luanti ContentDB"
