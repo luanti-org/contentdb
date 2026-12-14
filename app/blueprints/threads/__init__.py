@@ -17,8 +17,10 @@ from app.models import Package, db, User, Permission, Thread, UserRank, AuditSev
 from app.utils.models import add_notification, add_audit_log, get_system_user, get_package_by_info
 from app.utils.misc import is_yes, normalize_line_endings
 from app.utils.flask import has_blocked_domains, get_int_or_abort
+from app.utils.idempotency import make_submission_token, claim_submission_token, \
+	complete_submission_token, release_submission_token, peek_submission_token
 from flask_wtf import FlaskForm
-from wtforms import StringField, TextAreaField, SubmitField, BooleanField
+from wtforms import StringField, TextAreaField, SubmitField, BooleanField, HiddenField
 from wtforms.validators import InputRequired, Length
 
 
@@ -191,6 +193,7 @@ def delete_reply(id):
 
 
 class CommentForm(FlaskForm):
+	submission_token = HiddenField(default=make_submission_token)
 	comment = TextAreaField(lazy_gettext("Comment"), [InputRequired(), Length(2, 2000)], filters=[normalize_line_endings])
 	btn_submit = SubmitField(lazy_gettext("Comment"))
 
@@ -249,53 +252,79 @@ def view(id):
 			flash(gettext("Linking to blocked sites is not allowed"), "danger")
 			return render_template("threads/view.html", thread=thread, form=form)
 
+		token_scope = f"comment:{thread.id}"
+		token = form.submission_token.data
+		claimed, existing_url = claim_submission_token(token_scope, current_user.id, token)
+		if not claimed:
+			if not existing_url:
+				flash(gettext("Your comment is still being posted"), "info")
+			return redirect(thread.get_view_url())
+
 		if not current_user.get_comment_ratelimit().hit():
+			release_submission_token(token_scope, current_user.id, token)
 			flash(gettext("Please wait before commenting again"), "danger")
 			return redirect(thread.get_view_url())
 
-		reply = ThreadReply()
-		reply.author = current_user
-		reply.comment = comment
-		db.session.add(reply)
+		try:
+			reply = ThreadReply()
+			reply.author = current_user
+			reply.comment = comment
+			db.session.add(reply)
 
-		thread.replies.append(reply)
-		if current_user not in thread.watchers:
-			thread.watchers.append(current_user)
+			thread.replies.append(reply)
+			if current_user not in thread.watchers:
+				thread.watchers.append(current_user)
 
-		for mentioned_username in get_user_mentions(render_markdown(comment)):
-			mentioned = User.query.filter_by(username=mentioned_username).first()
-			if mentioned is None:
-				continue
+			for mentioned_username in get_user_mentions(render_markdown(comment)):
+				mentioned = User.query.filter_by(username=mentioned_username).first()
+				if mentioned is None:
+					continue
 
-			if not thread.check_perm(mentioned, Permission.SEE_THREAD):
-				continue
+				if not thread.check_perm(mentioned, Permission.SEE_THREAD):
+					continue
 
-			msg = "Mentioned by {} in '{}'".format(current_user.display_name, thread.title)
-			add_notification(mentioned, current_user, NotificationType.THREAD_REPLY,
-							 msg, thread.get_view_url(), thread.package)
+				msg = "Mentioned by {} in '{}'".format(current_user.display_name, thread.title)
+				add_notification(mentioned, current_user, NotificationType.THREAD_REPLY,
+								 msg, thread.get_view_url(), thread.package)
 
-			if mentioned not in thread.watchers:
-				thread.watchers.append(mentioned)
+				if mentioned not in thread.watchers:
+					thread.watchers.append(mentioned)
 
-		msg = "New comment on '{}'".format(thread.title)
-		add_notification(thread.watchers, current_user, NotificationType.THREAD_REPLY, msg, thread.get_view_url(), thread.package)
-		add_audit_log(AuditSeverity.NORMAL, current_user, msg, thread.get_view_url(), thread.package)
+			msg = "New comment on '{}'".format(thread.title)
+			add_notification(thread.watchers, current_user, NotificationType.THREAD_REPLY, msg, thread.get_view_url(), thread.package)
+			add_audit_log(AuditSeverity.NORMAL, current_user, msg, thread.get_view_url(), thread.package)
 
-		if thread.author == get_system_user():
-			post_discord_webhook.delay(current_user.display_name,
-					"Replied to bot messages: {}".format(thread.get_view_url(absolute=True)), True)
+			if thread.author == get_system_user():
+				post_discord_webhook.delay(current_user.display_name,
+						"Replied to bot messages: {}".format(thread.get_view_url(absolute=True)), True)
 
-		if thread.package and thread.package.review_thread_id == thread.id:
-			thread.package.approval_thread_stale = False
+			if thread.package and thread.package.review_thread_id == thread.id:
+				thread.package.approval_thread_stale = False
 
-		db.session.commit()
+			db.session.commit()
+		except Exception:
+			release_submission_token(token_scope, current_user.id, token)
+			raise
+
+		complete_submission_token(token_scope, current_user.id, token, thread.get_view_url())
 
 		return redirect(thread.get_view_url())
 
 	return render_template("threads/view.html", thread=thread, form=form)
 
 
+def _redirect_duplicate_thread(existing_url, package):
+	if existing_url:
+		return redirect(existing_url)
+
+	flash(gettext("Your thread is still being posted"), "info")
+	if package:
+		return redirect(package.get_url("packages.view"))
+	return redirect(url_for("threads.list_all"))
+
+
 class ThreadForm(FlaskForm):
+	submission_token = HiddenField(default=make_submission_token)
 	title	= StringField(lazy_gettext("Title"), [InputRequired(), Length(3,100)])
 	comment = TextAreaField(lazy_gettext("Comment"), [InputRequired(), Length(10, 2000)], filters=[normalize_line_endings])
 	private = BooleanField(lazy_gettext("Private"))
@@ -324,6 +353,15 @@ def new(author=None, name=None):
 	if not can_set_private:
 		del form.private
 
+	token_scope = f"thread:{package.id if package else 0}"
+	token = form.submission_token.data
+
+	# Before the checks below, so a resubmit of an opened thread isn't reported as failing them
+	if request.method == "POST":
+		seen, existing_url = peek_submission_token(token_scope, current_user.id, token)
+		if seen:
+			return _redirect_duplicate_thread(existing_url, package)
+
 	# Check that user can make the thread
 	if package and not package.check_perm(current_user, Permission.CREATE_THREAD):
 		flash(gettext("Unable to create thread!"), "danger")
@@ -351,61 +389,73 @@ def new(author=None, name=None):
 	elif form.validate_on_submit():
 		if has_blocked_domains(form.comment.data, current_user.username, "new thread"):
 			flash(gettext("Linking to blocked sites is not allowed"), "danger")
-		elif not current_user.get_open_thread_ratelimit().hit():
-			flash(gettext("Please wait before opening another thread"), "danger")
 		else:
-			thread = Thread()
-			thread.author  = current_user
-			thread.title   = form.title.data
-			thread.private = is_private_thread
-			thread.package = package
-			db.session.add(thread)
+			claimed, existing_url = claim_submission_token(token_scope, current_user.id, token)
+			if not claimed:
+				return _redirect_duplicate_thread(existing_url, package)
 
-			thread.watchers.append(current_user)
-			if package and package.author != current_user:
-				thread.watchers.append(package.author)
-
-			reply = ThreadReply()
-			reply.thread  = thread
-			reply.author  = current_user
-			reply.comment = form.comment.data
-			db.session.add(reply)
-
-			thread.replies.append(reply)
-
-			db.session.commit()
-
-			if is_review_thread:
-				assert package is not None
-				package.review_thread = thread
-
-			for mentioned_username in get_user_mentions(render_markdown(form.comment.data)):
-				mentioned = User.query.filter_by(username=mentioned_username).first()
-				if mentioned is None:
-					continue
-
-				msg = "Mentioned by {} in new thread '{}'".format(current_user.display_name, thread.title)
-				add_notification(mentioned, current_user, NotificationType.NEW_THREAD,
-								 msg, thread.get_view_url(), thread.package)
-
-				if mentioned not in thread.watchers:
-					thread.watchers.append(mentioned)
-
-			notif_msg = "New thread '{}'".format(thread.title)
-			if package is not None:
-				add_notification(package.maintainers, current_user, NotificationType.NEW_THREAD, notif_msg, thread.get_view_url(), package)
-			add_audit_log(AuditSeverity.NORMAL, current_user, notif_msg, thread.get_view_url(), package)
-
-			if is_review_thread:
-				post_discord_webhook.delay(current_user.display_name,
-						"Opened approval thread: {}".format(thread.get_view_url(absolute=True)), True)
+			if not current_user.get_open_thread_ratelimit().hit():
+				release_submission_token(token_scope, current_user.id, token)
+				flash(gettext("Please wait before opening another thread"), "danger")
 			else:
-				post_discord_webhook.delay(current_user.display_name,
-						"New thread: {}".format(thread.get_view_url(absolute=True)), True)
+				try:
+					thread = Thread()
+					thread.author  = current_user
+					thread.title   = form.title.data
+					thread.private = is_private_thread
+					thread.package = package
+					db.session.add(thread)
 
-			db.session.commit()
+					thread.watchers.append(current_user)
+					if package and package.author != current_user:
+						thread.watchers.append(package.author)
 
-			return redirect(thread.get_view_url())
+					reply = ThreadReply()
+					reply.thread  = thread
+					reply.author  = current_user
+					reply.comment = form.comment.data
+					db.session.add(reply)
+
+					thread.replies.append(reply)
+
+					db.session.commit()
+				except Exception:
+					release_submission_token(token_scope, current_user.id, token)
+					raise
+
+				complete_submission_token(token_scope, current_user.id, token, thread.get_view_url())
+
+				if is_review_thread:
+					assert package is not None
+					package.review_thread = thread
+
+				for mentioned_username in get_user_mentions(render_markdown(form.comment.data)):
+					mentioned = User.query.filter_by(username=mentioned_username).first()
+					if mentioned is None:
+						continue
+
+					msg = "Mentioned by {} in new thread '{}'".format(current_user.display_name, thread.title)
+					add_notification(mentioned, current_user, NotificationType.NEW_THREAD,
+									 msg, thread.get_view_url(), thread.package)
+
+					if mentioned not in thread.watchers:
+						thread.watchers.append(mentioned)
+
+				notif_msg = "New thread '{}'".format(thread.title)
+				if package is not None:
+					add_notification(package.maintainers, current_user, NotificationType.NEW_THREAD, notif_msg, thread.get_view_url(), package)
+				add_audit_log(AuditSeverity.NORMAL, current_user, notif_msg, thread.get_view_url(), package)
+
+				if is_review_thread:
+					post_discord_webhook.delay(current_user.display_name,
+							"Opened approval thread: {}".format(thread.get_view_url(absolute=True)), True)
+				else:
+					post_discord_webhook.delay(current_user.display_name,
+							"New thread: {}".format(thread.get_view_url(absolute=True)), True)
+
+				db.session.commit()
+
+				return redirect(thread.get_view_url())
 
 	return render_template("threads/new.html", form=form, package=package)
 
