@@ -56,12 +56,44 @@ document.querySelectorAll("textarea.markdown").forEach((element) => {
 		}
 	});
 
-	// Ctrl+enter to submit
+	// Ctrl+enter to submit and prevent double submission
 	if (element.getAttribute("data-enter-submit")) {
+		const form = element.form;
+		if (form && !form.dataset.submitGuard) {
+			form.dataset.submitGuard = "1";
+			const submitButtons = form.querySelectorAll('button[type="submit"], input[type="submit"]');
+			form.addEventListener("submit", (e) => {
+				if (form.dataset.submitting === "1") {
+					e.preventDefault();
+					return;
+				}
+				form.dataset.submitting = "1";
+				submitButtons.forEach((btn) => {
+					btn.disabled = true;
+				});
+			});
+			window.addEventListener("pageshow", (e) => {
+				if (e.persisted) {
+					delete form.dataset.submitting;
+					submitButtons.forEach((btn) => {
+						btn.disabled = false;
+					});
+				}
+			});
+		}
+
 		element.easy_mde.codemirror.on("keyup", (mirror, e) => {
 			if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-				element.form?.submit();
 				e.preventDefault();
+				if (!form) {
+					return;
+				}
+				if (form.requestSubmit) {
+					form.requestSubmit();
+				} else if (form.dataset.submitting !== "1") {
+					form.dataset.submitting = "1";
+					form.submit();
+				}
 			}
 		});
 	}
