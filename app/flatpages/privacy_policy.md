@@ -112,8 +112,8 @@ without being used, or a year after you logged in.
 
 ## Deleting your account
 
-You can delete your account from your account settings, as long as you don't own
-any packages.
+You can delete your account from [Settings > Account > Deletion](/user/delete/),
+as long as you don't own any packages.
 
 Your account will be deleted 7 days after you ask. During that time:
 

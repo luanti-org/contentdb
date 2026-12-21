@@ -15,7 +15,7 @@ from app.models import db, User, UserRank, UserSession, PendingUserDeletion, Use
 from app.tasks import emails, webhooktasks, usertasks
 from app.tasks.usertasks import process_pending_user_deletions
 from app.utils.misc import hash_token, random_string
-from ..factories import DEFAULT_PASSWORD, create_user, client_request
+from ..factories import DEFAULT_PASSWORD, create_user, client_request, login_as
 from ..utils import login, is_logged_in, make_package
 
 
@@ -436,3 +436,27 @@ def test_api_tokens_are_disabled_while_deletion_is_pending(client, send_user_ema
 	process_pending_user_deletions()
 	db.session.expire_all()
 	assert APIToken.query.get(token_id) is None
+
+
+def test_user_delete_shortcut_redirects_to_own_deletion_page(client):
+	user = create_user("deleter")
+	login_as(client, user)
+
+	rv = client_request(client, "GET", "/user/delete/")
+	assert rv.status_code == 302
+	assert rv.headers["Location"].endswith("/users/deleter/delete/")
+
+
+def test_user_delete_shortcut_needs_login(client):
+	rv = client_request(client, "GET", "/user/delete/")
+	assert rv.status_code == 302
+	assert "/user/login/" in rv.headers["Location"]
+
+
+@pytest.mark.parametrize("url", ["/report/", "/help/contact_us/", "/help/faq/", "/privacy_policy/"])
+def test_help_pages_link_to_self_service_deletion(client, url):
+	login_as(client, create_user("reporter"))
+
+	rv = client_request(client, "GET", url)
+	assert rv.status_code == 200
+	assert b'href="/user/delete/"' in rv.data

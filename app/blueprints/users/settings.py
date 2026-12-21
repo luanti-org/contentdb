@@ -360,9 +360,13 @@ class DeleteAccountForm(FlaskForm):
 	submit = SubmitField(lazy_gettext("Delete my account"))
 
 
+@bp.route("/user/delete/", methods=["GET"])
 @bp.route("/users/<username>/delete/", methods=["GET", "POST"])
 @login_required
-def delete(username):
+def delete(username=None):
+	if username is None:
+		return redirect(url_for("users.delete", username=current_user.username))
+
 	user = User.query.filter_by(username=username).first()
 	if not user:
 		abort(404)

@@ -39,6 +39,11 @@ email address, or [contact the admin](/help/contact_us/) to remove your email
 from the blacklist.
 
 
+### How do I delete my account?
+
+You can request a deletion using the self-service form at: [Settings > Account > Deletion](/user/delete/).
+
+
 ## Packages
 
 ### How can I create releases automatically?
