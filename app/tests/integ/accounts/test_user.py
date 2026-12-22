@@ -534,7 +534,7 @@ def test_password_reset_link_needs_confirming(client):
 	(True, "target@example.com"),
 ])
 def test_email_verification_link_needs_confirming(client, active, email):
-	target = create_user("target_user", active=active)
+	target = create_user("target_user", email="target@example.com", active=active)
 	ver = UserEmailVerification()
 	ver.user = target
 	ver.token_hash = hash_token("verify-token")
