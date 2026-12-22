@@ -176,7 +176,7 @@ def test_password_reset_link_does_not_alert(client, send_user_email):
 	db.session.add(ver)
 	db.session.commit()
 
-	rv = client_request(client, "GET", "/user/verify/?token=reset-token")
+	rv = client_request(client, "POST", "/user/verify/?token=reset-token")
 	assert rv.headers["Location"].endswith("/user/set-password/")
 
 	send_user_email.delay.assert_not_called()

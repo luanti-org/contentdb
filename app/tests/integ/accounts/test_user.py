@@ -3,6 +3,7 @@
 # Copyright (C) 2018-2025 rubenwardy <rw@rubenwardy>
 
 import datetime
+import re
 from unittest.mock import MagicMock
 
 import pytest
@@ -17,7 +18,7 @@ from app.tasks.usertasks import delete_expired_sessions
 from app.utils.misc import hash_token
 from app.utils.user import make_flask_login_password
 from ..utils import login, logout, is_logged_in
-from ..factories import create_user, login_as, get_user
+from ..factories import create_user, login_as, get_user, client_request, DEFAULT_PASSWORD
 
 
 def test_login_logout(client):
@@ -112,6 +113,10 @@ def test_register_flow(client, monkeypatch):
 	assert b"Unknown verification token!" in rv.data
 
 	rv = client.get(url_for('users.verify_email', token=token), follow_redirects=True)
+	assert b"Confirm email for " + username.encode() in rv.data
+	assert not User.query.filter_by(username=username).one().is_active
+
+	rv = client.post(url_for('users.verify_email', token=token), follow_redirects=True)
 	assert b"You may now log in" in rv.data
 
 	assert b"Sign out" not in rv.data
@@ -192,7 +197,7 @@ def test_require_password_reset(client, monkeypatch):
 	assert ver.email == user.email
 	assert ver.is_password_reset
 
-	rv = client.get(url_for("users.verify_email", token=token))
+	rv = client.post(url_for("users.verify_email", token=token))
 	assert rv.status_code == 302
 	assert rv.headers["Location"].endswith("/user/set-password/")
 
@@ -470,12 +475,99 @@ def test_login_again_ends_previous_session(client):
 
 	# Opening a password reset link logs in as that user, replacing the current session
 	g.pop("_login_user", None)
-	rv = client.get(url_for("users.verify_email", token="reset-token"))
+	rv = client.post(url_for("users.verify_email", token="reset-token"))
 	assert rv.headers["Location"].endswith("/user/set-password/")
 
 	admin = User.query.filter_by(username="rubenwardy").one()
 	assert UserSession.query.filter_by(user_id=admin.id).count() == 0
 	assert not is_logged_in(get_fresh(old_copy, "/"))
+
+
+def test_password_reset_link_needs_confirming(client):
+	target = create_user("target_user")
+	ver = UserEmailVerification()
+	ver.user = target
+	ver.token_hash = hash_token("reset-token")
+	ver.email = target.email
+	ver.is_password_reset = True
+	db.session.add(ver)
+	db.session.commit()
+
+	other = app.test_client()
+	login_fresh(other, "target_user", DEFAULT_PASSWORD)
+
+	app.config["WTF_CSRF_ENABLED"] = True
+	url = url_for("users.verify_email", token="reset-token")
+	g.pop("csrf_token", None)
+
+	# Opening the link, such as by a link scanner in an email client, changes nothing
+	rv = client_request(client, "GET", url)
+	assert rv.status_code == 200
+	assert b"Reset password for target_user" in rv.data
+	assert not is_logged_in(rv)
+
+	# A POST without the CSRF token from that page doesn't count
+	rv = client_request(client, "POST", url)
+	assert rv.status_code == 400
+	assert not is_logged_in(rv)
+
+	user = get_user("target_user")
+	assert user.password is not None
+	assert UserEmailVerification.query.filter_by(user_id=user.id).count() == 1
+	assert is_logged_in(get_fresh(other, "/"))
+
+	match = re.search(r'name="csrf_token" type="hidden" value="([^"]+)"', client_request(client, "GET", url).data.decode())
+	assert match
+	rv = client_request(client, "POST", url, data={"csrf_token": match.group(1)})
+	assert rv.status_code == 302
+	assert rv.headers["Location"].endswith("/user/set-password/")
+
+	user = get_user("target_user")
+	assert user.password is None
+	assert UserEmailVerification.query.filter_by(user_id=user.id).count() == 0
+	assert not is_logged_in(get_fresh(other, "/"))
+
+
+@pytest.mark.parametrize("active, email", [
+	(False, "target@example.com"),
+	(True, "new@example.com"),
+	(True, "target@example.com"),
+])
+def test_email_verification_link_needs_confirming(client, active, email):
+	target = create_user("target_user", active=active)
+	ver = UserEmailVerification()
+	ver.user = target
+	ver.token_hash = hash_token("verify-token")
+	ver.email = email
+	db.session.add(ver)
+	db.session.commit()
+
+	app.config["WTF_CSRF_ENABLED"] = True
+	url = url_for("users.verify_email", token="verify-token")
+	g.pop("csrf_token", None)
+
+	# Opening the link, such as by a link scanner in an email client, changes nothing
+	rv = client_request(client, "GET", url)
+	assert rv.status_code == 200
+	assert b"Confirm email for target_user" in rv.data
+
+	rv = client_request(client, "POST", url)
+	assert rv.status_code == 400
+
+	user = get_user("target_user")
+	assert user.is_active == active
+	assert user.email == "target@example.com"
+	assert UserEmailVerification.query.filter_by(user_id=user.id).count() == 1
+
+	match = re.search(r'name="csrf_token" type="hidden" value="([^"]+)"', client_request(client, "GET", url).data.decode())
+	assert match
+	rv = client_request(client, "POST", url, data={"csrf_token": match.group(1)})
+	assert rv.status_code == 302
+
+	user = get_user("target_user")
+	assert user.is_active
+	assert user.email == email
+	assert UserEmailVerification.query.filter_by(user_id=user.id).count() == 0
 
 
 def test_modtools_rank_banned_ends_sessions(client):

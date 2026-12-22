@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+
+{% block title %}
+	{% if ver.is_password_reset %}
+		{{ _("Reset password for %(username)s", username=user.username) }}
+	{% else %}
+		{{ _("Confirm email for %(username)s", username=user.username) }}
+	{% endif %}
+{% endblock %}
+
+{% block content %}
+{% from "macros/forms.html" import render_submit_field %}
+
+<div class="card box_grey">
+	<h3 class="card-header">{{ self.title() }}</h3>
+	<div class="card-body">
+		<form method="POST" action="" class="form" role="form">
+			{{ form.hidden_tag() }}
+			{% if ver.is_password_reset %}
+				{{ render_submit_field(form.submit, label=_("Reset password")) }}
+			{% else %}
+				{{ render_submit_field(form.submit, label=_("Confirm email")) }}
+			{% endif %}
+		</form>
+	</div>
+</div>
+{% endblock %}

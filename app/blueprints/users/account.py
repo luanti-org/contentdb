@@ -418,7 +418,11 @@ def confirm_email_verification(ver: UserEmailVerification, proves_delivery: bool
 	return True
 
 
-@bp.route("/user/verify/")
+class ConfirmEmailVerificationForm(FlaskForm):
+	submit = SubmitField(lazy_gettext("Confirm"))
+
+
+@bp.route("/user/verify/", methods=["GET", "POST"])
 def verify_email():
 	token = request.args.get("token")
 	ver = UserEmailVerification.query.filter_by(token_hash=hash_token(token)).first() if token else None
@@ -433,6 +437,10 @@ def verify_email():
 		return redirect(url_for("homepage.home"))
 
 	user = ver.user
+
+	form = ConfirmEmailVerificationForm()
+	if not form.validate_on_submit():
+		return render_template("users/verify_email.html", form=form, user=user, ver=ver, noindex=True)
 
 	add_audit_log(AuditSeverity.USER, user, "Confirmed their email",
 				  url_for("users.profile", username=user.username))

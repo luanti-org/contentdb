@@ -286,7 +286,7 @@ def test_reverify_clears_bounce(client, eager_tasks, mailpit):
 	assert match
 
 	before = datetime.datetime.utcnow()
-	rv = client_request(client, "GET", f"/user/verify/?token={match.group(1)}", follow_redirects=True)
+	rv = client_request(client, "POST", f"/user/verify/?token={match.group(1)}", follow_redirects=True)
 	assert rv.status_code == 200
 	assert b"emails will be sent to it again" in rv.data
 
