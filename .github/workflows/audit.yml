@@ -25,7 +25,11 @@ jobs:
         version: "0.13.6"
     - name: Audit dependencies
       shell: bash
-      run: uv audit --locked --preview-features audit-command 2>&1 | tee "$RUNNER_TEMP/audit.txt"
+      # GHSA-rr9w-vmjp-9cg9: Pillow's ImageMath, which ContentDB doesn't use
+      run: |
+        uv audit --locked --preview-features audit-command \
+          --ignore-until-fixed GHSA-rr9w-vmjp-9cg9 \
+          2>&1 | tee "$RUNNER_TEMP/audit.txt"
 
     # PRs already show the failure, and PRs from forks don't get secrets
     - name: Notify Discord
