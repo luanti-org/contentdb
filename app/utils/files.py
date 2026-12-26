@@ -2,22 +2,11 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2018-2025 rubenwardy <rw@rubenwardy>
 
-import contextlib
 import hashlib
 import os
-import tempfile
-import shutil
 import time
-from .misc import random_string
 
-@contextlib.contextmanager
-def get_temp_dir():
-	temp = os.path.join(tempfile.gettempdir(), random_string(10))
-	os.makedirs(temp, exist_ok=True)
-	try:
-		yield temp
-	finally:
-		shutil.rmtree(temp, ignore_errors=True)
+from sandboxed.files import get_temp_dir as get_temp_dir
 
 
 # Returns the SHA-256 of the file as lowercase hex

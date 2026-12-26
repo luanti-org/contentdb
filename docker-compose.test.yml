@@ -25,6 +25,7 @@ x-test: &test
     - "./utils/test/config.cfg:/run/config/config.cfg:ro"
     # Test the working tree without rebuilding the image
     - "./app:/home/cdb/app:ro"
+    - "./sandboxed:/home/cdb/sandboxed:ro"
     - "./utils:/home/cdb/utils:ro"
     - "./migrations:/home/cdb/migrations:ro"
   tmpfs:
@@ -66,6 +67,11 @@ services:
     <<: *test
     ports: !override
       - "127.0.0.1:5124:5123"
+    # The tests run in the app, and the sandbox tests need what the worker has. Added to no-new-privileges.
+    security_opt:
+      - seccomp=./sandbox-seccomp.json
+      - apparmor=unconfined
+      - systempaths=unconfined
 
   worker:
     extends:
