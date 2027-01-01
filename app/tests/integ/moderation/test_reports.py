@@ -10,6 +10,7 @@ import io
 
 import pytest
 
+from app import app
 from app.models import db, User, UserRank, Report, ReportAttachment, ReportCategory, AuditLogEntry, Thread, \
 	ThreadReply
 from ..factories import create_user, create_thread, create_report, login_as, client_request
@@ -222,3 +223,54 @@ def test_edit_report(client, username, status):
 	report = get_report(report.id)
 	assert (report.title == "Edited report title") == (status == 302)
 	assert AuditLogEntry.query.filter_by(title="Edited report \"Edited report title\"").count() == (1 if status == 302 else 0)
+
+
+@pytest.mark.parametrize("query,visible", [
+	("", True),
+	("?url=/users/reporter/", True),
+	("?category=account_deletion&url=/users/other/", False),
+])
+def test_account_deletion_option_visibility(client, query, visible):
+	login_as(client, create_user("reporter"))
+
+	rv = client_request(client, "GET", f"/report/{query}")
+	assert rv.status_code == 200
+	html = rv.data.decode("utf-8")
+	assert ('value="ACCOUNT_DELETION"' in html) == visible
+
+
+@pytest.mark.parametrize("url_suffix", [
+	"",
+	"/users/Reporter/stats/",
+	"/user/forum/reporter_forums/",
+])
+def test_account_deletion_report_allowed_for_own_account(client, url_suffix):
+	reporter = create_user("reporter")
+	reporter.forums_username = "reporter_forums"
+	db.session.commit()
+	login_as(client, reporter)
+
+	base_url = app.config["BASE_URL"].rstrip("/")
+	target_url = f"{base_url}{url_suffix}" if url_suffix else ""
+	rv = client_request(client, "POST", "/report/", data=report_form(
+			category="ACCOUNT_DELETION", url=target_url, title="Delete my account please"))
+
+	assert rv.status_code == 302
+	report = Report.query.one()
+	assert report.category == ReportCategory.ACCOUNT_DELETION
+	assert report.url == (target_url or f"{base_url}/users/reporter/")
+
+
+def test_account_deletion_report_rejected_for_other_account(client):
+	login_as(client, create_user("reporter"))
+
+	base_url = app.config["BASE_URL"].rstrip("/")
+	rv = client_request(client, "POST", "/report/", data=report_form(
+			category="ACCOUNT_DELETION", url=f"{base_url}/users/other/",
+			title="Delete this account please"))
+
+	assert rv.status_code == 200
+	html = rv.data.decode("utf-8")
+	assert "Account deletion reports can only be created for your own account." in html
+	assert 'value="ACCOUNT_DELETION"' not in html
+	assert Report.query.count() == 0
