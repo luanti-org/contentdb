@@ -2,8 +2,11 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2018-2025 rubenwardy <rw@rubenwardy>
 
-from flask import Blueprint, request, render_template, url_for, abort, flash
-from flask_babel import lazy_gettext
+import posixpath
+from urllib.parse import unquote, urlsplit
+
+from flask import Blueprint, current_app, request, render_template, url_for, abort, flash
+from flask_babel import gettext, lazy_gettext
 from flask_login import current_user, login_required
 from flask_wtf import FlaskForm
 from werkzeug.utils import redirect
@@ -19,6 +22,47 @@ from app.utils.misc import is_no, normalize_line_endings, random_string
 from app.utils.models import add_audit_log, add_replies
 
 bp = Blueprint("report", __name__)
+
+
+def _parse_local_path_parts(url: str) -> list[str] | None:
+	url = url.strip()
+	if not url or "\\" in url or any(ord(c) < 0x20 or ord(c) == 0x7f for c in url):
+		return None
+
+	# Keep semicolon text in the path because Flask treats it as part of the username.
+	parsed = urlsplit(url)
+	if parsed.scheme or parsed.netloc:
+		base = urlsplit(current_app.config["BASE_URL"])
+		if parsed.scheme not in ("http", "https") or parsed.netloc.lower() != base.netloc.lower():
+			return None
+
+	path = posixpath.normpath(unquote(parsed.path))
+	if not path.startswith("/"):
+		return None
+
+	return [part for part in path.split("/") if part]
+
+
+def is_own_account_url(url: str, user: User) -> bool:
+	parts = _parse_local_path_parts(url)
+	if not parts:
+		return False
+
+	if parts[0] == "users" and len(parts) >= 2:
+		return parts[1].lower() == user.username.lower()
+
+	if parts[0] == "user" and len(parts) >= 3 and parts[1] == "forum":
+		return bool(user.forums_username) and parts[2].lower() == user.forums_username.lower()
+
+	return False
+
+
+def _hide_account_deletion_if_needed(form: ReportForm, check_url: str | None, user: User):
+	if check_url and not is_own_account_url(check_url, user):
+		form.category.choices = [
+			choice for choice in ReportCategory.choices(with_none=True)
+			if choice[0] != ReportCategory.ACCOUNT_DELETION
+		]
 
 
 class ReportForm(FlaskForm):
@@ -43,66 +87,80 @@ def report():
 		url = abs_url_samesite(url)
 
 	form = ReportForm() if current_user.is_authenticated else None
+	allow_account_deletion = not url or (current_user.is_authenticated and is_own_account_url(url, current_user))
 	if form and request.method == "GET":
 		try:
-			form.category.data = ReportCategory.coerce(request.args.get("category"))
+			category = ReportCategory.coerce(request.args.get("category"))
+			if category != ReportCategory.ACCOUNT_DELETION or allow_account_deletion:
+				form.category.data = category
 		except KeyError:
 			pass
 		form.url.data = url
 		form.title.data = request.args.get("title", "")
 
 	if form and form.validate_on_submit():
-		# Upload the attachment first, so that an invalid file doesn't leave a report behind
-		attachment_path = None
-		if form.file_upload.data:
-			try:
-				attachment_path, _ = upload_file(form.file_upload.data, "image", lazy_gettext("a PNG, JPEG, or WebP image file"))
-			except DomainError as e:
-				flash(e.message, "danger")
-				return render_template("report/report.html", form=form, url=url, is_anon=is_anon)
+		if form.category.data == ReportCategory.ACCOUNT_DELETION and form.url.data and \
+				not is_own_account_url(form.url.data, current_user):
+			form.url.errors = [*form.url.errors, gettext("Account deletion reports can only be created for your own account.")]
+		else:
+			# Upload the attachment first, so that an invalid file doesn't leave a report behind
+			attachment_path = None
+			if form.file_upload.data:
+				try:
+					attachment_path, _ = upload_file(form.file_upload.data, "image", lazy_gettext("a PNG, JPEG, or WebP image file"))
+				except DomainError as e:
+					flash(e.message, "danger")
+					_hide_account_deletion_if_needed(form, form.url.data, current_user)
+					return render_template("report/report.html", form=form, url=url, is_anon=is_anon)
 
-		report = Report()
-		report.id = random_string(8)
-		report.user = current_user if current_user.is_authenticated else None
-		form.populate_obj(report)
+			report = Report()
+			report.id = random_string(8)
+			report.user = current_user if current_user.is_authenticated else None
+			form.populate_obj(report)
+			if report.category == ReportCategory.ACCOUNT_DELETION and not report.url:
+				report.url = abs_url_for("users.profile", username=current_user.username)
 
-		if current_user.is_authenticated:
-			title = f"Report: {form.title.data}"
-			thread = Thread()
-			thread.title = title if len(title) <= 100 else (title[:97] + "...")
-			thread.author = current_user
-			thread.private = True
-			thread.watchers.extend(User.query.filter(User.rank >= UserRank.MODERATOR).all())
-			db.session.add(thread)
+			if current_user.is_authenticated:
+				title = f"Report: {form.title.data}"
+				thread = Thread()
+				thread.title = title if len(title) <= 100 else (title[:97] + "...")
+				thread.author = current_user
+				thread.private = True
+				thread.watchers.extend(User.query.filter(User.rank >= UserRank.MODERATOR).all())
+				db.session.add(thread)
+				db.session.flush()
+
+				report.thread = thread
+
+				add_replies(thread, current_user, f"**{report.category.title} report created**\n\n{form.message.data}")
+			else:
+				ip_addr = request.remote_addr or ""
+				report.message = ip_addr + "\n\n" + report.message
+
+			db.session.add(report)
 			db.session.flush()
 
-			report.thread = thread
+			if attachment_path:
+				atmt = ReportAttachment()
+				report.attachments.add(atmt)
+				atmt.upload_path = attachment_path
+				db.session.add(atmt)
 
-			add_replies(thread, current_user, f"**{report.category.title} report created**\n\n{form.message.data}")
-		else:
-			ip_addr = request.remote_addr or ""
-			report.message = ip_addr + "\n\n" + report.message
+			if current_user.is_authenticated:
+				add_audit_log(AuditSeverity.USER, current_user, f"New report: {report.title}",
+						url_for("report.view", rid=report.id))
 
-		db.session.add(report)
-		db.session.flush()
+			db.session.commit()
 
-		if attachment_path:
-			atmt = ReportAttachment()
-			report.attachments.add(atmt)
-			atmt.upload_path = attachment_path
-			db.session.add(atmt)
+			abs_url = abs_url_for("report.view", rid=report.id)
+			msg = f"**New Report**\nReport on `{report.url}`\n\n{report.title}\n\nView: {abs_url}"
+			post_discord_webhook.delay(None if is_anon else current_user.username, msg, True)
 
-		if current_user.is_authenticated:
-			add_audit_log(AuditSeverity.USER, current_user, f"New report: {report.title}",
-					url_for("report.view", rid=report.id))
+			return redirect(url_for("report.report_received", rid=report.id))
 
-		db.session.commit()
-
-		abs_url = abs_url_for("report.view", rid=report.id)
-		msg = f"**New Report**\nReport on `{report.url}`\n\n{report.title}\n\nView: {abs_url}"
-		post_discord_webhook.delay(None if is_anon else current_user.username, msg, True)
-
-		return redirect(url_for("report.report_received", rid=report.id))
+	if form:
+		hide_url = form.url.data if request.method == "POST" else url
+		_hide_account_deletion_if_needed(form, hide_url, current_user)
 
 	return render_template("report/report.html", form=form, url=url, is_anon=is_anon)
 
